@@ -14,10 +14,12 @@ mod http;
 mod lora;
 mod mcp;
 mod mdns;
+mod night_radio;
 mod scheduler;
 mod session_manager;
 mod sounds;
 mod store;
+mod v1file;
 mod watchdog;
 
 use std::path::PathBuf;

@@ -156,6 +156,7 @@ pub struct Device {
     recovery: Option<Recovery>,
     pub(crate) light: Option<LightScene>,
     pub(crate) cache: CommandCache,
+    extra_sounds: Vec<String>,
 }
 
 impl Device {
@@ -172,6 +173,7 @@ impl Device {
             recovery: None,
             light: None,
             cache: CommandCache::default(),
+            extra_sounds: Vec::new(),
         }
     }
 
@@ -432,7 +434,15 @@ impl Device {
     }
 
     fn sound_available(&self, id: &str) -> bool {
-        id == "default" || self.platform.sounds.iter().any(|sound| sound.id == id)
+        id == "default"
+            || self.platform.sounds.iter().any(|sound| sound.id == id)
+            || self.extra_sounds.iter().any(|extra| extra == id)
+    }
+
+    /// Sounds the host found at run time (imported on the Raspberry Pi),
+    /// which alarms may reference besides the platform's.
+    pub fn set_extra_sounds(&mut self, ids: Vec<String>) {
+        self.extra_sounds = ids;
     }
 
     // ----- Nap (`RobineWake.Nap`) --------------------------------------------

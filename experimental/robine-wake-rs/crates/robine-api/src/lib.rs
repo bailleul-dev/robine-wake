@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use chrono::{DateTime, Utc};
 
 pub use breathing::{Breathing, Cadence};
+pub use command::{Extension, ExtensionError, NoExtension};
 pub use dawn::Dawn;
 pub use device::{AudioOutput, Device, SnapshotError};
 pub use light::{

@@ -1,6 +1,6 @@
 //! Versioned command envelopes (`RobineWake.Bluetooth.Command`).
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -80,25 +80,90 @@ impl CommandCache {
     }
 }
 
+/// Failure of an [`Extension`] operation, answered like a device error.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExtensionError {
+    Code(&'static str),
+    /// Field messages, answered as `validation_failed`.
+    Validation(BTreeMap<String, String>),
+}
+
+impl From<ExtensionError> for Error {
+    fn from(error: ExtensionError) -> Self {
+        match error {
+            ExtensionError::Code(code) => Error::Code(code),
+            ExtensionError::Validation(errors) => Error::Validation(errors),
+        }
+    }
+}
+
+/// Operations a host adds to the protocol (night radio, breathing, a light
+/// on another board on the Raspberry Pi), served through the same envelope,
+/// idempotency cache and error codes as the device's own.
+pub trait Extension {
+    /// The advertised operation list, given the device's own.
+    fn operations(&self, device: Vec<&'static str>) -> Vec<&'static str> {
+        device
+    }
+
+    /// Handles `operation` before the device does; `None` leaves it to the
+    /// device.
+    fn dispatch(
+        &mut self,
+        _device: &mut Device,
+        _operation: &str,
+        _body: &Map<String, Value>,
+        _ctx: &Context,
+        _out: &mut Outcome,
+    ) -> Option<core::result::Result<Value, ExtensionError>> {
+        None
+    }
+
+    /// Completes the `capabilities.get` answer.
+    fn capabilities(&self, _capabilities: &mut Map<String, Value>) {}
+
+    /// Completes the `state.get` payload.
+    fn state(&self, _device: &Device, _ctx: &Context, _state: &mut Map<String, Value>) {}
+
+    /// Called after a successful `device.factory_reset`.
+    fn factory_reset(&mut self, _out: &mut Outcome) {}
+}
+
+/// The device alone, as on the ESP32.
+pub struct NoExtension;
+
+impl Extension for NoExtension {}
+
 impl Device {
     /// Executes one `POST /api/v1/command` body and returns the JSON response.
     pub fn handle(&mut self, request: &[u8], ctx: &Context) -> (Vec<u8>, Outcome) {
+        self.handle_with(request, ctx, &mut NoExtension)
+    }
+
+    /// [`Device::handle`] with the operations of a host [`Extension`].
+    pub fn handle_with(&mut self, request: &[u8], ctx: &Context, ext: &mut dyn Extension) -> (Vec<u8>, Outcome) {
         let mut out = Outcome::default();
         let response = match serde_json::from_slice::<Value>(request) {
-            Ok(Value::Object(envelope)) => self.handle_envelope(&envelope, ctx, &mut out),
+            Ok(Value::Object(envelope)) => self.handle_envelope(&envelope, ctx, ext, &mut out),
             _ => serialize(&dto::failure(&Value::Null, "invalid_envelope", None)),
         };
         (response, out)
     }
 
-    fn handle_envelope(&mut self, envelope: &Map<String, Value>, ctx: &Context, out: &mut Outcome) -> Vec<u8> {
+    fn handle_envelope(
+        &mut self,
+        envelope: &Map<String, Value>,
+        ctx: &Context,
+        ext: &mut dyn Extension,
+        out: &mut Outcome,
+    ) -> Vec<u8> {
         let id = envelope.get("id").cloned().unwrap_or(Value::Null);
         let operation = envelope.get("op").and_then(Value::as_str);
         match (envelope.get("v"), operation) {
             (Some(version), Some(operation)) if version.as_u64() == Some(VERSION) => {
                 match id.as_str() {
-                    Some(request_id) => self.execute_cached(request_id, operation, envelope, ctx, out),
-                    None => self.execute(operation, envelope, ctx, out),
+                    Some(request_id) => self.execute_cached(request_id, operation, envelope, ctx, ext, out),
+                    None => self.execute(operation, envelope, ctx, ext, out),
                 }
             }
             (Some(version), _) if version.as_u64() != Some(VERSION) => {
@@ -114,6 +179,7 @@ impl Device {
         operation: &str,
         envelope: &Map<String, Value>,
         ctx: &Context,
+        ext: &mut dyn Extension,
         out: &mut Outcome,
     ) -> Vec<u8> {
         let fingerprint: [u8; 32] = Sha256::digest(serialize(&Value::Object(envelope.clone()))).into();
@@ -124,10 +190,10 @@ impl Device {
             if let Some(response) = &entry.response {
                 return response.clone();
             }
-            return self.execute(operation, envelope, ctx, out);
+            return self.execute(operation, envelope, ctx, ext, out);
         }
 
-        let response = self.execute(operation, envelope, ctx, out);
+        let response = self.execute(operation, envelope, ctx, ext, out);
         let stored = (!READ_ONLY.contains(&operation)).then(|| response.clone());
         self.cache.put(CacheEntry {
             id: request_id.into(),
@@ -137,7 +203,14 @@ impl Device {
         response
     }
 
-    fn execute(&mut self, operation: &str, envelope: &Map<String, Value>, ctx: &Context, out: &mut Outcome) -> Vec<u8> {
+    fn execute(
+        &mut self,
+        operation: &str,
+        envelope: &Map<String, Value>,
+        ctx: &Context,
+        ext: &mut dyn Extension,
+        out: &mut Outcome,
+    ) -> Vec<u8> {
         let id = envelope.get("id").cloned().unwrap_or(Value::Null);
         let empty = Map::new();
         let body = match envelope.get("body") {
@@ -147,7 +220,11 @@ impl Device {
         };
 
         let mut local = Outcome::default();
-        let response = match self.dispatch(operation, body, ctx, &mut local) {
+        let result = match ext.dispatch(self, operation, body, ctx, &mut local) {
+            Some(result) => result.map_err(Error::from),
+            None => self.dispatch(operation, body, ctx, ext, &mut local),
+        };
+        let response = match result {
             Ok(result) => {
                 out.merge(local);
                 dto::success(&id, result)
@@ -161,7 +238,14 @@ impl Device {
         serialize(&response)
     }
 
-    fn dispatch(&mut self, operation: &str, body: &Map<String, Value>, ctx: &Context, out: &mut Outcome) -> Result<Value> {
+    fn dispatch(
+        &mut self,
+        operation: &str,
+        body: &Map<String, Value>,
+        ctx: &Context,
+        ext: &mut dyn Extension,
+        out: &mut Outcome,
+    ) -> Result<Value> {
         let text = |key: &str| body.get(key).and_then(Value::as_str);
         let body_value = || Value::Object(body.clone());
 
@@ -170,13 +254,23 @@ impl Device {
         }
 
         match operation {
-            "capabilities.get" => Ok(json!({
-                "contract_version": VERSION,
-                "security": "remote-button-hmac-sha256-counter",
-                "operations": self.operations(),
-                "response_transport": "http",
-            })),
-            "state.get" => Ok(self.state_payload(ctx)),
+            "capabilities.get" => {
+                let mut capabilities = Map::new();
+                capabilities.insert("contract_version".into(), json!(VERSION));
+                capabilities.insert("security".into(), json!("remote-button-hmac-sha256-counter"));
+                capabilities.insert("operations".into(), json!(ext.operations(self.operations())));
+                capabilities.insert("response_transport".into(), json!("http"));
+                ext.capabilities(&mut capabilities);
+                Ok(Value::Object(capabilities))
+            }
+            "state.get" => {
+                let mut state = match self.state_payload(ctx) {
+                    Value::Object(state) => state,
+                    _ => unreachable!("the state payload is an object"),
+                };
+                ext.state(self, ctx, &mut state);
+                Ok(Value::Object(state))
+            }
 
             "alarm.create" => {
                 let alarm = self.create_alarm(&body_value(), ctx, out)?;
@@ -264,6 +358,7 @@ impl Device {
             "device.factory_reset" => match text("confirmation") {
                 Some("RESET") => {
                     self.factory_reset(out);
+                    ext.factory_reset(out);
                     Ok(json!({ "factory_reset": true }))
                 }
                 _ => Err(Error::Code("invalid_body")),
