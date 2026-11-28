@@ -34,7 +34,8 @@ trap 'rm -rf "$WORK"' EXIT
 
 # QEMU's BCM2835 watchdog resets the machine as soon as the daemon arms it
 # (with -no-reboot, QEMU just exits): the driver stays off here. The real Pi
-# keeps its watchdog (PLT-004.4).
+# keeps its watchdog (PLT-004.4). The Pi's console is HDMI (tty1, the UART
+# belongs to the guide light); QEMU's is the serial port.
 NO_WATCHDOG=initcall_blacklist=bcm2835_wdt_driver_init
 
 tryboot=0
@@ -60,7 +61,7 @@ while :; do
 		-nographic -no-reboot \
 		-kernel "$WORK/Image" \
 		-dtb "$IMAGES/qemu/rpi3.dtb" \
-		-append "$(cat "$WORK/cmdline.txt") dwc_otg.fiq_fsm_enable=0 $NO_WATCHDOG" \
+		-append "$(cat "$WORK/cmdline.txt") console=ttyAMA0,115200 dwc_otg.fiq_fsm_enable=0 $NO_WATCHDOG" \
 		-drive file="$SD",if=sd,format=raw \
 		-usb -device usb-net,netdev=net0 \
 		-netdev user,id=net0,hostfwd=tcp::"${SSH_PORT:-2222}"-:22,hostfwd=tcp::"${HTTP_PORT:-4000}"-:4000 \

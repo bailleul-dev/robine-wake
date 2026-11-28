@@ -1,31 +1,36 @@
 #!/bin/sh
-# Validate a slot booted on trial (OPS-001.3): once the daemon answers on
-# /health, make this slot the default. Without an answer within the deadline,
-# reboot: the firmware then boots the previous, validated slot.
+# Wait for the daemon to answer on /health (OPS-001.3), then:
+# - on a slot booted on trial, make it the default; without an answer within
+#   the deadline, reboot so that the firmware boots the previous slot;
+# - turn the board LEDs off. While they stay on, the daemon is not healthy.
 exec 2>&1
 
 DEADLINE=120
 idle() { exec sleep 2147483647; }
+healthy() { wget -q -T 2 -O /dev/null http://127.0.0.1:4000/health; }
 
 slot=$(robine-fw slot)
-if [ "$slot" = unknown ]; then
-	echo "fw-validate: running slot unknown, nothing to validate"
-	idle
-fi
-if [ "$(fw_printenv -n "$slot.robine_fw_validated" 2>/dev/null)" = 1 ]; then
-	idle
+trial=
+if [ "$slot" != unknown ] &&
+   [ "$(fw_printenv -n "$slot.robine_fw_validated" 2>/dev/null)" != 1 ]; then
+	trial=1
+	echo "fw-validate: slot $slot on trial, waiting for the daemon"
 fi
 
-echo "fw-validate: slot $slot on trial, waiting for the daemon"
 elapsed=0
-while [ "$elapsed" -lt "$DEADLINE" ]; do
-	if wget -q -T 2 -O /dev/null http://127.0.0.1:4000/health; then
-		robine-fw validate && echo "fw-validate: slot $slot validated"
-		idle
-	fi
+until healthy; do
 	sleep 1
 	elapsed=$((elapsed + 1))
+	if [ -n "$trial" ] && [ "$elapsed" -ge "$DEADLINE" ]; then
+		echo "fw-validate: slot $slot unhealthy after ${DEADLINE}s, back to the previous slot"
+		exec reboot
+	fi
+	[ "$elapsed" = "$DEADLINE" ] && echo "fw-validate: daemon still unhealthy after ${DEADLINE}s, LEDs left on"
 done
 
-echo "fw-validate: slot $slot unhealthy after ${DEADLINE}s, back to the previous slot"
-exec reboot
+if [ -n "$trial" ]; then
+	robine-fw validate && echo "fw-validate: slot $slot validated"
+fi
+echo "fw-validate: daemon healthy after ${elapsed}s, LEDs off"
+robine-leds off
+idle

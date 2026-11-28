@@ -104,6 +104,9 @@ task complete {
 
         fat_mkfs(\${AUTOBOOT_PART_OFFSET}, \${AUTOBOOT_PART_COUNT})
         fat_setlabel(\${AUTOBOOT_PART_OFFSET}, "AUTOBOOT")
+        # An empty config.txt next to autoboot.txt, exactly as the Nerves
+        # layout that boots on this Pi 3 (its rpi3 fwup.conf does the same).
+        fat_touch(\${AUTOBOOT_PART_OFFSET}, "config.txt")
         fat_mkfs(\${BOOT_A_PART_OFFSET}, \${BOOT_A_PART_COUNT})
         fat_setlabel(\${BOOT_A_PART_OFFSET}, "BOOT-A")
         fat_mkdir(\${BOOT_A_PART_OFFSET}, "overlays")

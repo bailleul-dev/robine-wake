@@ -1,0 +1,36 @@
+#!/bin/sh
+# Wi-Fi (PLT-003): wpa_supplicant and DHCP on wlan0 when a configuration
+# exists. /data/network/wpa_supplicant.conf overrides the built-in one.
+exec 2>&1
+
+conf=
+for candidate in /data/network/wpa_supplicant.conf /etc/wpa_supplicant.conf; do
+	if [ -f "$candidate" ]; then
+		conf=$candidate
+		break
+	fi
+done
+if [ -z "$conf" ] || ! command -v wpa_supplicant >/dev/null 2>&1; then
+	exec sleep 2147483647
+fi
+
+# brcmfmac brings wlan0 up a few seconds after boot.
+for attempt in $(seq 1 60); do
+	[ -e /sys/class/net/wlan0 ] && break
+	sleep 1
+done
+if [ ! -e /sys/class/net/wlan0 ]; then
+	echo "wifi: no wlan0 after 60 s (driver or firmware missing?)"
+	exec sleep 60
+fi
+
+mkdir -p /var/run/wpa_supplicant
+# A previous run's supplicant (service restart) still holds the interface.
+killall wpa_supplicant 2>/dev/null && sleep 1
+echo "wifi: wpa_supplicant on wlan0 with $conf"
+wpa_supplicant -B -s -i wlan0 -c "$conf" || {
+	echo "wifi: wpa_supplicant failed"
+	exec sleep 10
+}
+ip link set wlan0 up
+exec udhcpc -f -i wlan0 -s /usr/share/udhcpc/default.script

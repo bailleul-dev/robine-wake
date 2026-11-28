@@ -16,11 +16,8 @@ dtparam=i2c_arm=on
 dtoverlay=hifiberry-dacplus
 # GPIO 14/15: the guide light's ESP32 (ttyAMA0 with disable-bt below).
 enable_uart=1
-# Board LEDs off at night, as v1 (PWR, ACT, Ethernet).
-dtparam=pwr_led_trigger=none
-dtparam=pwr_led_activelow=off
-dtparam=act_led_trigger=none
-dtparam=act_led_activelow=off
+# Ethernet LEDs off, as v1. PWR and ACT stay on during boot as a sign of
+# life; robine-leds turns them off once the daemon is healthy.
 dtparam=eth_led0=14
 dtparam=eth_led1=14
 [pi02]

@@ -32,6 +32,7 @@ if [ -n "${ROBINE_WIFI_SSID:-}" ]; then
 	cat > "$TARGET_DIR/etc/wpa_supplicant.conf" <<-WPA
 	ctrl_interface=/var/run/wpa_supplicant
 	update_config=0
+	country=FR
 
 	network={
 		ssid="$ROBINE_WIFI_SSID"
@@ -44,6 +45,7 @@ if [ -n "${ROBINE_WIFI_SSID:-}" ]; then
 else
 	echo "Wi-Fi: not configured (ROBINE_WIFI_SSID unset), Ethernet only"
 fi
+chmod 0755 "$TARGET_DIR/usr/sbin/robine-leds"
 
 mkdir -p "$TARGET_DIR/usr/share/fwup"
 ROBINE_BOARD_DIR=$BOARD_DIR ROBINE_FW_VERSION=${ROBINE_FW_VERSION:-0.0.0-dev} \

@@ -101,12 +101,22 @@ Le nouveau slot démarre une fois en `tryboot`. Sans `/health` dans les
 Flasher le firmware Nerves signé (`make burn-sd` à la racine du dépôt). Puis
 remettre la sauvegarde v1 dans `/data` par `sftp`.
 
-### Console série
+### Console et dépannage
 
-L'UART GPIO 14/15 sert à l'ESP32 de la lumière guide, donc il n'y a pas de
-getty dessus. Seuls les messages du noyau y passent, et l'ESP32 les ignore.
-Pour retrouver un login série avec l'ESP32 débranché : `touch /data/console`
-par SSH, puis redémarrer.
+L'UART GPIO 14/15 sert à l'ESP32 de la lumière guide : la console du noyau est
+sur l'HDMI (`tty1`), sans login. Pour un login sur la console :
+`touch /data/console` par SSH, puis redémarrer.
+
+- **LED PWR et ACT** : allumées pendant le démarrage, puis éteintes par
+  `fw-validate` dès que `/health` répond. Si elles restent allumées, le Pi
+  tourne mais le démon ne répond pas.
+- **Réseau** : l'Ethernet et le Wi-Fi démarrent en parallèle (services
+  `network` et `wifi`, logs dans `/run/log/`). Un câble suffit donc pour
+  retrouver le Pi.
+- **`/data/log/boot.0.txt`** : à 30 s, 3 min et 10 min de chaque démarrage, un
+  relevé (cmdline, slots, adresses, logs des services, dmesg), avec les cinq
+  derniers démarrages. Il se lit par SSH, ou sur un PC en montant la partition
+  ext4 `robine-data` de la carte.
 
 ## Organisation
 

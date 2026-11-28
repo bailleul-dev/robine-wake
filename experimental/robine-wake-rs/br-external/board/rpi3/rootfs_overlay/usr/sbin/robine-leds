@@ -1,0 +1,19 @@
+#!/bin/sh
+# Board LEDs (PWR, ACT). They stay on during boot, as a sign of life, and go
+# off once the daemon is healthy (fw-validate), so the bedroom stays dark.
+#   robine-leds off
+# Every LED the device tree declares: ACT/PWR or led0/led1 depending on the
+# kernel, nothing else on this board.
+for led in /sys/class/leds/*; do
+	[ -d "$led" ] || continue
+	case "$1" in
+		off)
+			echo none > "$led/trigger"
+			echo 0 > "$led/brightness"
+			;;
+		*)
+			echo "usage: robine-leds off" >&2
+			exit 2
+			;;
+	esac
+done

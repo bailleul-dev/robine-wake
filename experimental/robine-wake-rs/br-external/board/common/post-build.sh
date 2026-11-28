@@ -9,6 +9,17 @@ rm -f "$TARGET_DIR/etc/init.d/S50dropbear"
 # Unused BusyBox daemons.
 rm -f "$TARGET_DIR/etc/init.d/S50crond"
 
+# Services whose program this board does not ship (AirPlay and Bluetooth on
+# the Pi 3): without this, runsv would restart them every second.
+for pair in shairport-sync:shairport-sync bluealsa-aplay:bluealsa-aplay; do
+	service=${pair%%:*}
+	program=${pair#*:}
+	if [ -d "$TARGET_DIR/etc/service/$service" ] &&
+	   [ ! -x "$TARGET_DIR/usr/bin/$program" ] && [ ! -x "$TARGET_DIR/usr/sbin/$program" ]; then
+		rm -rf "$TARGET_DIR/etc/service/$service"
+	fi
+done
+
 # The rootfs is read-only: runsv state goes to /run (created by S05data).
 for service in "$TARGET_DIR"/etc/service/*; do
 	name=${service##*/}

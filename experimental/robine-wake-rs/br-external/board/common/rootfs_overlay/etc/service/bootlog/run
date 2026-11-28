@@ -1,0 +1,37 @@
+#!/bin/sh
+# Keep a trace of each boot on /data/log (boot.0.txt is the latest, up to 5),
+# readable over SSH or from the SD card on a PC when the Pi is unreachable.
+exec 2>&1
+dir=/data/log
+mountpoint -q /data || exec sleep 2147483647
+mkdir -p "$dir"
+for n in 3 2 1 0; do
+	[ -f "$dir/boot.$n.txt" ] && mv -f "$dir/boot.$n.txt" "$dir/boot.$((n + 1)).txt"
+done
+
+snapshot() {
+	{
+		echo "=== $1, uptime $(cut -d' ' -f1 /proc/uptime) s, $(date -u)"
+		cat /proc/cmdline
+		robine-fw status 2>/dev/null
+		ip addr
+		ip route
+		for log in /run/log/*/current; do
+			[ -f "$log" ] || continue
+			echo "--- $log"
+			tail -n 100 "$log"
+		done
+		echo "--- dmesg"
+		dmesg
+	} > "$dir/boot.0.txt.tmp" 2>&1
+	mv -f "$dir/boot.0.txt.tmp" "$dir/boot.0.txt"
+	sync
+}
+
+sleep 30
+snapshot "30 s"
+sleep 150
+snapshot "3 min"
+sleep 420
+snapshot "10 min"
+exec sleep 2147483647

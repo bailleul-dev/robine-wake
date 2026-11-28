@@ -22,7 +22,10 @@ impl MdnsResponder {
             http_port,
             &[("path", "/")][..],
         )
-        .map_err(|e| format!("invalid http mdns service: {e}"))?;
+        .map_err(|e| format!("invalid http mdns service: {e}"))?
+        // Without it, robine-wake.local is announced with no address and
+        // never resolves; the daemon also follows DHCP changes on wlan0/eth0.
+        .enable_addr_auto();
 
         daemon
             .register(http_info)
@@ -38,7 +41,8 @@ impl MdnsResponder {
                 ssh_port,
                 empty_props,
             )
-            .map_err(|e| format!("invalid ssh mdns service: {e}"))?;
+            .map_err(|e| format!("invalid ssh mdns service: {e}"))?
+            .enable_addr_auto();
 
             daemon
                 .register(ssh_info)
