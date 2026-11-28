@@ -56,22 +56,9 @@ impl SessionManager {
             .map(|t| t.with_timezone(&Utc))
             .unwrap_or(now);
 
-        let config = SessionConfig {
-            alarm_id: alarm.id.clone(),
-            correlation_id,
-            target_time,
-            prewake_seconds: alarm.prewake_seconds,
-            sound_id: alarm.sound_id.clone(),
-            strong_sound_id: alarm.strong_sound_id.clone(),
-            start_gain: alarm.volume_profile.start,
-            ceiling_gain: alarm.volume_profile.ceiling,
-            strong_gain: alarm.volume_profile.strong,
-            max_snoozes: alarm.snooze.maximum,
-            snooze_duration_seconds: alarm.snooze.duration_seconds,
-            // ALM-002.7: Remote dismissal gate is frozen at session start
-            remote_dismiss_enabled: self.store.get_smartphone_dismiss_enabled(),
-            light_target_id: alarm.light_profile.target_id.clone(),
-        };
+        let mut config = SessionConfig::from_alarm(alarm, correlation_id, target_time);
+        // ALM-002.7: Remote dismissal gate is frozen at session start
+        config.remote_dismiss_enabled = self.store.get_smartphone_dismiss_enabled();
 
         let mut session = WakeSession::new(session_id, config, now);
         let effects = session
@@ -210,6 +197,8 @@ impl SessionManager {
                 SessionEffect::PublishEvent { event, data } => {
                     self.events.publish(&event, Some(data));
                 }
+                // The daemon drives no LED strip.
+                SessionEffect::LightDawn { .. } | SessionEffect::LightOff => {}
             }
         }
     }
@@ -221,7 +210,7 @@ pub fn session_json(session: &WakeSession) -> Value {
         "alarm_id": session.config.alarm_id,
         "correlation_id": session.config.correlation_id,
         "status": session.status,
-        "phase": session.phase,
+        "phase": session.audio_phase,
         "current_gain": session.current_gain,
         "current_sound_id": session.current_sound_id,
         "snooze_count": session.snooze_count,
@@ -231,8 +220,8 @@ pub fn session_json(session: &WakeSession) -> Value {
         "started_at": session.started_at.map(|t| t.to_rfc3339()),
         "snoozed_until": session.snoozed_until.map(|t| t.to_rfc3339()),
         "ended_at": session.ended_at.map(|t| t.to_rfc3339()),
-        "end_reason": session.end_reason,
-        "total_ringing_seconds": session.total_ringing_seconds,
+        "end_reason": session.terminal_reason,
+        "total_ringing_seconds": session.audible_ms / 1_000,
     })
 }
 

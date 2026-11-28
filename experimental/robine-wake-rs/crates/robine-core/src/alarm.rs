@@ -32,10 +32,13 @@ pub enum DismissPolicy {
     Either,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What the strip does when the session ends. Hue sunrises saved with
+/// `restore` turn the strip off, where Hue restored the room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndBehavior {
-    Restore,
+    #[default]
+    #[serde(alias = "restore")]
     Off,
     Leave,
 }
@@ -48,15 +51,20 @@ pub struct VolumeProfile {
     pub ramp_seconds: i64,
 }
 
+/// Dawn on the LED strip over the pre-wake: daylight at the alarm time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LightProfile {
     pub enabled: bool,
-    pub target_id: Option<String>,
-    pub target_name: Option<String>,
-    pub start_brightness: i64,
-    pub end_brightness: i64,
-    pub ramp_seconds: i64,
     pub end_behavior: EndBehavior,
+}
+
+impl Default for LightProfile {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            end_behavior: EndBehavior::Off,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,14 +96,27 @@ pub struct Alarm {
 
 impl Alarm {
     /// Build a validated alarm from loose JSON input. `now` seeds `created_at`.
+    ///
+    /// The device has no camera (`camera_enabled: false` in the Elixir
+    /// configuration), so the dismiss policy is always `manual`.
     pub fn new(input: &Value, now: DateTime<Utc>) -> Result<Alarm, Errors> {
+        Self::new_with_camera(input, now, false)
+    }
+
+    /// [`Alarm::new`] on a device with a bed camera: `bed_exit` and `either`
+    /// dismiss policies are kept.
+    pub fn new_with_camera(
+        input: &Value,
+        now: DateTime<Utc>,
+        camera_enabled: bool,
+    ) -> Result<Alarm, Errors> {
         let attrs = match input.as_object() {
             Some(map) => map,
             None => return Err(error("alarm", "must be an object")),
         };
 
         let created_at = match attrs.get("created_at") {
-            None | Some(Value::Null) => truncate(now),
+            None => truncate(now),
             Some(value) => parse_datetime(value)?,
         };
         let local_time = parse_time(attrs.get("local_time"))?;
@@ -108,12 +129,16 @@ impl Alarm {
             parse_prewake(attrs.get("prewake_seconds"), volume_profile.ramp_seconds)?;
         let light_profile = parse_light(attrs.get("light_profile"))?;
         let snooze = parse_snooze(attrs.get("snooze"))?;
+        let dismiss_policy = if camera_enabled {
+            dismiss_policy
+        } else {
+            DismissPolicy::Manual
+        };
 
         let alarm = Alarm {
             id: text(attrs.get("id")).unwrap_or_else(generate_id),
             created_at,
-            label: text(attrs.get("label"))
-                .unwrap_or_else(|| "Alarm".to_string())
+            label: string(attrs.get("label"), "Alarm")
                 .chars()
                 .take(80)
                 .collect(),
@@ -122,8 +147,8 @@ impl Alarm {
             days_of_week,
             one_shot_date,
             timezone,
-            sound_id: text(attrs.get("sound_id")).unwrap_or_else(|| "default".into()),
-            strong_sound_id: text(attrs.get("strong_sound_id")).unwrap_or_else(|| "default".into()),
+            sound_id: string(attrs.get("sound_id"), "default"),
+            strong_sound_id: string(attrs.get("strong_sound_id"), "default"),
             prewake_seconds,
             volume_profile,
             light_profile,
@@ -269,7 +294,7 @@ fn parse_datetime(value: &Value) -> Result<DateTime<Utc>, Errors> {
 
 fn parse_time(value: Option<&Value>) -> Result<NaiveTime, Errors> {
     let raw = match value {
-        None | Some(Value::Null) => "07:00".to_string(),
+        None => "07:00".to_string(),
         Some(Value::String(text)) => text.clone(),
         Some(_) => return Err(error("local_time", "is invalid")),
     };
@@ -306,7 +331,7 @@ fn parse_days(value: Option<&Value>) -> Result<Vec<u8>, Errors> {
         "sunday",
     ];
     let items = match value {
-        None | Some(Value::Null) => return Ok((1..=7).collect()),
+        None => return Ok((1..=7).collect()),
         Some(Value::Array(items)) => items,
         Some(_) => return Err(error("days_of_week", "must be a list")),
     };
@@ -333,7 +358,7 @@ fn parse_days(value: Option<&Value>) -> Result<Vec<u8>, Errors> {
 
 fn validate_timezone(value: Option<&Value>) -> Result<String, Errors> {
     match value {
-        None | Some(Value::Null) => Ok("Europe/Paris".to_string()),
+        None => Ok("Europe/Paris".to_string()),
         Some(Value::String(text)) => match text.parse::<Tz>() {
             Ok(_) => Ok(text.clone()),
             Err(_) => Err(error("timezone", "is not a known IANA time zone")),
@@ -344,7 +369,7 @@ fn validate_timezone(value: Option<&Value>) -> Result<String, Errors> {
 
 fn parse_policy(value: Option<&Value>) -> Result<DismissPolicy, Errors> {
     match value {
-        None | Some(Value::Null) => Ok(DismissPolicy::Manual),
+        None => Ok(DismissPolicy::Manual),
         Some(Value::String(text)) => match text.as_str() {
             "manual" => Ok(DismissPolicy::Manual),
             "bed_exit" => Ok(DismissPolicy::BedExit),
@@ -360,7 +385,7 @@ fn parse_policy(value: Option<&Value>) -> Result<DismissPolicy, Errors> {
 
 fn parse_volume(value: Option<&Value>) -> Result<VolumeProfile, Errors> {
     let map = match value {
-        None | Some(Value::Null) => &Map::new(),
+        None => &Map::new(),
         Some(Value::Object(map)) => map,
         Some(_) => return Err(error("volume_profile", "must be an object")),
     };
@@ -388,7 +413,7 @@ fn parse_volume(value: Option<&Value>) -> Result<VolumeProfile, Errors> {
 
 fn parse_prewake(value: Option<&Value>, default: i64) -> Result<i64, Errors> {
     let seconds = match value {
-        None | Some(Value::Null) => default,
+        None => default,
         Some(value) => integer(Some(value), -1),
     };
     if (0..=3600).contains(&seconds) {
@@ -401,78 +426,35 @@ fn parse_prewake(value: Option<&Value>, default: i64) -> Result<i64, Errors> {
     }
 }
 
+/// `parse_light/1`: only the switch and the end behavior; the Hue keys of
+/// older alarms (`target_id`, brightness, `ramp_seconds`) are dropped.
 fn parse_light(value: Option<&Value>) -> Result<LightProfile, Errors> {
     let map = match value {
-        None | Some(Value::Null) => &Map::new(),
+        None => &Map::new(),
         Some(Value::Object(map)) => map,
         Some(_) => return Err(error("light_profile", "must be an object")),
     };
     let end_behavior = match map.get("end_behavior") {
-        None | Some(Value::Null) => Some(EndBehavior::Restore),
+        None => Some(EndBehavior::Off),
         Some(Value::String(text)) => match text.as_str() {
-            "restore" => Some(EndBehavior::Restore),
-            "off" => Some(EndBehavior::Off),
+            "restore" | "off" => Some(EndBehavior::Off),
             "leave" => Some(EndBehavior::Leave),
             _ => None,
         },
         Some(_) => None,
     };
-    let enabled = map.get("enabled").is_some_and(truthy);
-    let target_id = optional_text(map.get("target_id"));
-    let start = integer(map.get("start_brightness"), 1);
-    let end = integer(map.get("end_brightness"), 70);
-    let ramp_seconds = integer(map.get("ramp_seconds"), 900);
-
-    if enabled && target_id.is_none() {
-        return Err(error("light_profile", "requires a Hue target when enabled"));
+    match end_behavior {
+        Some(end_behavior) => Ok(LightProfile {
+            enabled: map.get("enabled").is_none_or(truthy),
+            end_behavior,
+        }),
+        None => Err(error("light_profile", "end_behavior must be off or leave")),
     }
-    if let Some(id) = &target_id {
-        let valid = !id.is_empty()
-            && id.len() <= 64
-            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if !valid {
-            return Err(error(
-                "light_profile",
-                "contains an invalid Hue target identifier",
-            ));
-        }
-    }
-    if !(1..=100).contains(&start) || !(1..=100).contains(&end) {
-        return Err(error(
-            "light_profile",
-            "brightness must be between 1 and 100",
-        ));
-    }
-    if end < start {
-        return Err(error(
-            "light_profile",
-            "end brightness must be at least the start brightness",
-        ));
-    }
-    let end_behavior = match end_behavior {
-        Some(behavior) if (0..=3600).contains(&ramp_seconds) => behavior,
-        _ => {
-            return Err(error(
-                "light_profile",
-                "contains values outside supported bounds",
-            ))
-        }
-    };
-
-    Ok(LightProfile {
-        enabled,
-        target_id,
-        target_name: optional_text(map.get("target_name")),
-        start_brightness: start,
-        end_brightness: end,
-        ramp_seconds,
-        end_behavior,
-    })
 }
 
 fn parse_snooze(value: Option<&Value>) -> Result<Snooze, Errors> {
     let map = match value {
-        None | Some(Value::Null) => &Map::new(),
+        None => &Map::new(),
         Some(Value::Object(map)) => map,
         Some(_) => return Err(error("snooze", "must be an object")),
     };
@@ -518,10 +500,13 @@ fn text(value: Option<&Value>) -> Option<String> {
     }
 }
 
-fn optional_text(value: Option<&Value>) -> Option<String> {
-    text(value)
-        .filter(|text| !text.is_empty())
-        .map(|text| text.chars().take(120).collect())
+/// `get(attrs, key, default) |> to_string()`: a missing key takes the
+/// default, an explicit `null` becomes an empty string.
+fn string(value: Option<&Value>, default: &str) -> String {
+    match value {
+        None => default.to_string(),
+        Some(value) => text(Some(value)).unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]
@@ -537,8 +522,9 @@ mod tests {
             .with_timezone(&Utc)
     }
 
+    /// `Alarm.new/1` under the Elixir test configuration (`camera_enabled: true`).
     fn new(input: Value) -> Result<Alarm, Errors> {
-        Alarm::new(&input, utc("2026-01-01T00:00:00Z"))
+        Alarm::new_with_camera(&input, utc("2026-01-01T00:00:00Z"), true)
     }
 
     #[test]
@@ -591,9 +577,9 @@ mod tests {
             assert!(err.contains_key("volume_profile"), "{volume}");
         }
 
-        let err =
-            new(json!({ "light_profile": { "enabled": true, "target_id": null } })).unwrap_err();
-        assert!(err.contains_key("light_profile"));
+        let err = new(json!({ "light_profile": { "enabled": true, "end_behavior": "blink" } }))
+            .unwrap_err();
+        assert_eq!(err["light_profile"], "end_behavior must be off or leave");
     }
 
     #[test]
@@ -621,7 +607,13 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_a_hue_wake_light_profile() {
+    fn a_dawn_on_the_strip_by_default_and_hue_sunrises_become_strip_dawns() {
+        let alarm = new(json!({})).unwrap();
+        assert_eq!(
+            alarm.light_profile,
+            LightProfile { enabled: true, end_behavior: EndBehavior::Off }
+        );
+
         let alarm = new(json!({
             "light_profile": {
                 "enabled": true,
@@ -630,20 +622,62 @@ mod tests {
                 "start_brightness": 2,
                 "end_brightness": 80,
                 "ramp_seconds": 1_200,
-                "end_behavior": "off"
+                "end_behavior": "restore"
             }
         }))
         .unwrap();
+        assert_eq!(
+            alarm.to_map()["light_profile"],
+            json!({ "enabled": true, "end_behavior": "off" })
+        );
 
-        assert_eq!(alarm.light_profile.end_behavior, EndBehavior::Off);
+        let alarm =
+            new(json!({ "light_profile": { "enabled": false, "end_behavior": "leave" } })).unwrap();
         assert_eq!(
-            alarm.to_map()["light_profile"]["target_name"],
-            json!("Chambre")
+            alarm.light_profile,
+            LightProfile { enabled: false, end_behavior: EndBehavior::Leave }
         );
+    }
+
+    #[test]
+    fn without_a_camera_every_alarm_is_dismissed_by_hand() {
+        let alarm = Alarm::new(
+            &json!({ "dismiss_policy": "bed_exit" }),
+            utc("2026-01-01T00:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(alarm.dismiss_policy, DismissPolicy::Manual);
+
+        let err = Alarm::new(&json!({ "dismiss_policy": "never" }), utc("2026-01-01T00:00:00Z"))
+            .unwrap_err();
+        assert!(err.contains_key("dismiss_policy"));
+    }
+
+    #[test]
+    fn explicit_nulls_follow_the_elixir_defaults() {
+        assert_eq!(new(json!({ "local_time": null })).unwrap_err()["local_time"], "is invalid");
+        assert_eq!(new(json!({ "timezone": null })).unwrap_err()["timezone"], "is invalid");
+        assert_eq!(new(json!({ "days_of_week": null })).unwrap_err()["days_of_week"], "must be a list");
         assert_eq!(
-            alarm.to_map()["light_profile"]["end_behavior"],
-            json!("off")
+            new(json!({ "snooze": null })).unwrap_err()["snooze"],
+            "must be an object"
         );
+        assert!(new(json!({ "prewake_seconds": null })).is_err());
+        let alarm = new(json!({ "label": null, "one_shot_date": null })).unwrap();
+        assert_eq!(alarm.label, "");
+        assert!(!new(json!({ "enabled": null })).unwrap().enabled);
+        assert!(new(json!({})).unwrap().enabled);
+    }
+
+    #[test]
+    fn a_snapshot_saved_with_the_hue_profile_still_deserializes() {
+        let profile: LightProfile = serde_json::from_value(json!({
+            "enabled": false, "target_id": null, "target_name": null,
+            "start_brightness": 1, "end_brightness": 70, "ramp_seconds": 900,
+            "end_behavior": "restore"
+        }))
+        .unwrap();
+        assert_eq!(profile, LightProfile { enabled: false, end_behavior: EndBehavior::Off });
     }
 
     #[test]
@@ -764,6 +798,7 @@ mod tests {
         let alarm = new(persisted.clone()).unwrap();
         let mut expected = persisted.as_object().unwrap().clone();
         expected["volume_profile"]["strong"] = json!(85);
+        expected["light_profile"] = json!({ "enabled": true, "end_behavior": "off" });
         assert_eq!(Value::Object(alarm.to_map()), Value::Object(expected));
     }
 }

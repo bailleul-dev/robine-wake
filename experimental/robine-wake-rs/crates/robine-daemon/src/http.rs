@@ -183,7 +183,7 @@ async fn snooze_session(State(app): State<Shared>) -> Response {
 
 async fn dismiss_session(State(app): State<Shared>) -> Response {
     let now = Utc::now();
-    match app.sessions.dismiss(robine_core::session::DismissSource::RemoteApi, now).await {
+    match app.sessions.dismiss(robine_core::session::DismissSource::Smartphone, now).await {
         Ok(session) => (StatusCode::OK, Json(json!({ "status": "ok", "data": session }))).into_response(),
         Err(e) if e == "smartphone_dismiss_disabled" => (
             StatusCode::FORBIDDEN,

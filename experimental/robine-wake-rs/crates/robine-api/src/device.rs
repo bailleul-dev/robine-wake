@@ -9,10 +9,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use chrono::{DateTime, Duration, Timelike, Utc};
-use robine_core::session::PLATEAU_DURATION_SECONDS;
+use robine_core::session::{AudioPhase, CATCH_UP_SECONDS, MAX_SESSION_MS};
 use robine_core::{
-    Alarm, DismissSource, Errors, RingingPhase, SessionConfig, SessionError, SessionEvent,
-    SessionStatus, WakeSession,
+    Alarm, DismissSource, Errors, SessionConfig, SessionError, SessionEvent, WakeSession,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -22,8 +21,6 @@ use crate::dto::{self, iso8601};
 use crate::light::LightScene;
 use crate::{Context, Outcome, Platform, SESSION_CHANGED, STATE_CHANGED};
 
-/// A missed occurrence still rings if the device catches up within this delay.
-const CATCH_UP_SECONDS: i64 = 300;
 /// Wake sessions kept in the persistent history.
 const MAX_HISTORY: usize = 20;
 /// Alarms the persistent snapshot is sized for.
@@ -62,10 +59,10 @@ pub(crate) enum DismissOrigin {
 }
 
 impl DismissOrigin {
-    fn reason(self) -> &'static str {
+    fn source(self) -> DismissSource {
         match self {
-            DismissOrigin::Smartphone => "smartphone",
-            DismissOrigin::RemoteButton => "remote_button",
+            DismissOrigin::Smartphone => DismissSource::Smartphone,
+            DismissOrigin::RemoteButton => DismissSource::RemoteButton,
         }
     }
 }
@@ -142,6 +139,7 @@ struct Pairing {
 struct Recovery {
     alarm_id: String,
     scheduled_for: DateTime<Utc>,
+    created_at: DateTime<Utc>,
 }
 
 pub struct Device {
@@ -198,6 +196,7 @@ impl Device {
                 device.recovery = Some(Recovery {
                     alarm_id: record.alarm_id.clone(),
                     scheduled_for: record.scheduled_for,
+                    created_at: record.created_at,
                 });
             }
             record.state = "interrupted".into();
@@ -221,7 +220,7 @@ impl Device {
     /// What the speaker should play, if an alarm is audible.
     pub fn audio(&self) -> Option<AudioOutput<'_>> {
         let active = self.active.as_ref()?;
-        matches!(active.core.status, SessionStatus::Ringing | SessionStatus::FailedSafe).then(|| {
+        active.core.status.is_audible().then(|| {
             AudioOutput {
                 sound_id: &active.core.current_sound_id,
                 gain: active.core.current_gain,
@@ -303,8 +302,9 @@ impl Device {
         let Some(alarm) = self.alarm(&recovery.alarm_id).cloned() else {
             return;
         };
-        let still_relevant = (ctx.now - recovery.scheduled_for).num_seconds()
-            < robine_core::session::SAFETY_TIMEOUT_SECONDS;
+        // `SessionRecovery`: a session younger than `max_session_ms` resumes.
+        let age_ms = (ctx.now - recovery.created_at).num_milliseconds();
+        let still_relevant = (0..=MAX_SESSION_MS).contains(&age_ms);
         if still_relevant {
             let _ = self.start_session(alarm, recovery.scheduled_for, false, false, ctx, out);
         }
@@ -479,28 +479,14 @@ impl Device {
         let now = seconds(ctx.now);
         let id = robine_core::alarm::generate_id();
         let smartphone_dismiss_allowed = test_mode || self.smartphone_dismiss_enabled;
-        // The core starts in the strong phase once the plateau after the
-        // target time is over.
-        let target_time = if strong {
-            now - Duration::seconds(PLATEAU_DURATION_SECONDS + 1)
-        } else {
-            scheduled_for
-        };
-        let config = SessionConfig {
-            alarm_id: alarm.id.clone(),
-            correlation_id: id.clone(),
-            target_time,
-            prewake_seconds: alarm.prewake_seconds,
-            sound_id: alarm.sound_id.clone(),
-            strong_sound_id: alarm.strong_sound_id.clone(),
-            start_gain: alarm.volume_profile.start,
-            ceiling_gain: alarm.volume_profile.ceiling,
-            strong_gain: alarm.volume_profile.strong,
-            max_snoozes: if alarm.snooze.enabled { alarm.snooze.maximum } else { 0 },
-            snooze_duration_seconds: alarm.snooze.duration_seconds,
-            remote_dismiss_enabled: smartphone_dismiss_allowed,
-            light_target_id: alarm.light_profile.target_id.clone(),
-        };
+        let mut config = SessionConfig::from_alarm(&alarm, id.clone(), scheduled_for);
+        config.remote_dismiss_enabled =
+            smartphone_dismiss_allowed && self.platform.remote_dismiss_enabled;
+        config.test_mode = test_mode;
+        // `alarm.trigger_strong` starts directly in the strong phase.
+        if strong {
+            config.start_phase = AudioPhase::Strong;
+        }
         let mut core = WakeSession::new(id.clone(), config, scheduled_for);
         core.step(SessionEvent::Start, now)
             .map_err(|_| Error::Code("invalid_state"))?;
@@ -510,7 +496,7 @@ impl Device {
             alarm_id: alarm.id.clone(),
             scheduled_for,
             created_at: now,
-            state: status_text(core.status).into(),
+            state: core.status.as_str().into(),
             test_mode,
             snooze_count: 0,
             terminal_reason: None,
@@ -542,16 +528,37 @@ impl Device {
         let Some(active) = self.active.as_mut() else {
             return;
         };
-        let before = (active.core.status, active.core.phase);
+        let before = (active.core.status, active.core.audio_phase);
         let _ = active.core.step(SessionEvent::Tick(now), now);
-        let after = (active.core.status, active.core.phase);
-        if before == after {
-            return;
+        let after = (active.core.status, active.core.audio_phase);
+        if before != after {
+            self.session_changed(now, out);
         }
-        if after.0 == SessionStatus::TimedOut {
-            self.finish("timed_out", now, out);
+    }
+
+    /// `WakeSession.audio_failed/1`: the speaker could not play the alarm
+    /// (after the driver's retries, `AUDIO_RETRY_DELAYS_MS`).
+    pub fn audio_failed(&mut self, reason: &str, ctx: &Context) -> Outcome {
+        let mut out = Outcome::default();
+        let now = seconds(ctx.now);
+        if let Some(active) = self.active.as_mut() {
+            let event = SessionEvent::AudioFailed { reason: reason.into() };
+            if active.core.step(event, now).is_ok_and(|effects| !effects.is_empty()) {
+                self.session_changed(now, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Records the state of the active session, or ends it once terminal.
+    fn session_changed(&mut self, now: DateTime<Utc>, out: &mut Outcome) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        if active.core.status.is_terminal() {
+            self.finish(now, out);
         } else {
-            let state = status_text(after.0);
+            let state = active.core.status.as_str();
             let id = active.core.id.clone();
             self.update_record(&id, |record| record.state = state.into());
             out.changed(SESSION_CHANGED);
@@ -561,19 +568,16 @@ impl Device {
     pub(crate) fn snooze(&mut self, ctx: &Context, out: &mut Outcome) -> Result<Value> {
         let now = seconds(ctx.now);
         let active = self.active.as_mut().ok_or(Error::Code("no_active_session"))?;
-        if active.core.status == SessionStatus::Snoozed {
-            return Ok(session_dto(active, None, None));
-        }
-        if !active.alarm.snooze.enabled {
-            return Err(Error::Code("snooze_disabled"));
-        }
-        active.core.step(SessionEvent::Snooze, now).map_err(|error| match error {
-            SessionError::MaxSnoozesReached => Error::Code("snooze_limit"),
-            SessionError::AlreadyEnded => Error::Code("no_active_session"),
-            _ => Error::Code("invalid_state"),
-        })?;
+        let effects = active
+            .core
+            .step(SessionEvent::Snooze, now)
+            .map_err(|error| Error::Code(error.code()))?;
 
-        let dto = session_dto(active, None, None);
+        let dto = session_dto(active, None);
+        if effects.is_empty() {
+            // Already snoozed.
+            return Ok(dto);
+        }
         let (id, count) = (active.core.id.clone(), active.core.snooze_count);
         self.update_record(&id, |record| {
             record.state = "snoozed".into();
@@ -588,33 +592,33 @@ impl Device {
         let Some(active) = self.active.as_mut() else {
             return Ok(json!({ "state": "idle", "terminal_reason": "already_inactive" }));
         };
-        let gated = !self.platform.remote_dismiss_enabled || !active.smartphone_dismiss_allowed;
-        if origin == DismissOrigin::Smartphone && !active.test_mode && gated {
-            return Err(Error::Code("smartphone_dismiss_disabled"));
-        }
-        // The gate above is the Elixir one; the core only records the stop.
-        let _ = active.core.step(SessionEvent::Dismiss { source: DismissSource::Manual }, now);
-        Ok(self.finish(origin.reason(), now, out))
+        active
+            .core
+            .step(SessionEvent::Dismiss { source: origin.source() }, now)
+            .map_err(|error: SessionError| Error::Code(error.code()))?;
+        Ok(self.finish(now, out))
     }
 
-    fn finish(&mut self, reason: &str, now: DateTime<Utc>, out: &mut Outcome) -> Value {
+    fn finish(&mut self, now: DateTime<Utc>, out: &mut Outcome) -> Value {
         let active = self.active.take().expect("finish requires an active session");
-        let state = status_text(active.core.status);
+        let state = active.core.status.as_str();
+        let reason = active.core.terminal_reason.map(|reason| reason.as_str());
+        let ended_at = active.core.ended_at.unwrap_or(now);
         let snooze_count = active.core.snooze_count;
         self.update_record(&active.core.id, |record| {
             record.state = state.into();
-            record.terminal_reason = Some(reason.into());
-            record.ended_at = Some(now);
+            record.terminal_reason = reason.map(Into::into);
+            record.ended_at = Some(ended_at);
             record.snooze_count = snooze_count;
         });
         out.changed(SESSION_CHANGED);
-        session_dto(&active, Some(reason), Some(now))
+        session_dto(&active, Some(ended_at))
     }
 
     pub(crate) fn active_session(&self) -> Value {
         self.active
             .as_ref()
-            .map_or(Value::Null, |active| session_dto(active, None, None))
+            .map_or(Value::Null, |active| session_dto(active, None))
     }
 
     pub(crate) fn recent_sessions(&self, limit: usize) -> Vec<Value> {
@@ -870,34 +874,19 @@ fn seconds(datetime: DateTime<Utc>) -> DateTime<Utc> {
     datetime.with_nanosecond(0).unwrap_or(datetime)
 }
 
-fn status_text(status: SessionStatus) -> &'static str {
-    match status {
-        SessionStatus::Scheduled | SessionStatus::Starting => "starting",
-        SessionStatus::Ringing => "ringing",
-        SessionStatus::Snoozed => "snoozed",
-        SessionStatus::Dismissed => "dismissed",
-        SessionStatus::TimedOut => "timed_out",
-        SessionStatus::FailedSafe => "failed_safe",
-    }
-}
-
 fn is_terminal(state: &str) -> bool {
     matches!(state, "dismissed" | "timed_out" | "missed" | "interrupted")
 }
 
-fn session_dto(active: &ActiveSession, terminal_reason: Option<&str>, ended_at: Option<DateTime<Utc>>) -> Value {
-    let audio_phase = match active.core.phase {
-        Some(RingingPhase::Strong) => "strong",
-        _ => "gentle",
-    };
+fn session_dto(active: &ActiveSession, ended_at: Option<DateTime<Utc>>) -> Value {
     let map = json!({
         "id": active.core.id,
         "alarm_id": active.alarm.id,
-        "state": status_text(active.core.status),
-        "terminal_reason": terminal_reason,
+        "state": active.core.status.as_str(),
+        "terminal_reason": active.core.terminal_reason.map(|reason| reason.as_str()),
         "created_at": iso8601(&active.created_at),
         "ended_at": ended_at.as_ref().map(iso8601),
-        "audio_phase": audio_phase,
+        "audio_phase": active.core.audio_phase.as_str(),
         "current_gain": active.core.current_gain,
         "snooze_count": active.core.snooze_count,
         "smartphone_dismiss_allowed": active.smartphone_dismiss_allowed,
