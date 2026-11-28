@@ -5,14 +5,16 @@ set -e
 
 BOARD_DIR=$(cd "$(dirname "$0")" && pwd)
 FWUP="$HOST_DIR/bin/fwup"
-KEY_DIR=${ROBINE_FWUP_KEY_DIR:-$BOARD_DIR/../../../output/keys}
+. "$BOARD_DIR/fwup-key.sh"
 export ROBINE_FW_VERSION=${ROBINE_FW_VERSION:-0.0.0-dev}
 
 cd "$BINARIES_DIR"
 "$BOARD_DIR/gen-fwup-conf.sh" "$BINARIES_DIR" "$BOARD_DIR" > fwup.conf
 "$FWUP" -c -f fwup.conf -o robine-wake-unsigned.fw
-"$FWUP" -S -s "$KEY_DIR/fwup-key.priv" -i robine-wake-unsigned.fw -o robine-wake.fw
+"$FWUP" -S -s "$FWUP_PRIVATE_KEY" -i robine-wake-unsigned.fw -o robine-wake.fw
 rm -f robine-wake-unsigned.fw
+# The image must verify with the key it ships, or no update would ever apply.
+"$FWUP" -V -p "$FWUP_PUBLIC_KEY" -i robine-wake.fw
 
 # Image for dd or Raspberry Pi Imager. Flashing robine-wake.fw with fwup
 # instead lets /data expand to the whole card.

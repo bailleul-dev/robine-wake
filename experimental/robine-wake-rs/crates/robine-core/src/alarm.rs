@@ -423,9 +423,7 @@ fn parse_light(value: Option<&Value>) -> Result<LightProfile, Errors> {
     let end = integer(map.get("end_brightness"), 70);
     let ramp_seconds = integer(map.get("ramp_seconds"), 900);
 
-    if enabled && target_id.is_none() {
-        return Err(error("light_profile", "requires a Hue target when enabled"));
-    }
+    // Enabled without a target: the guide light (v1 alarms carry none).
     if let Some(id) = &target_id {
         let valid = !id.is_empty()
             && id.len() <= 64
@@ -591,8 +589,8 @@ mod tests {
             assert!(err.contains_key("volume_profile"), "{volume}");
         }
 
-        let err =
-            new(json!({ "light_profile": { "enabled": true, "target_id": null } })).unwrap_err();
+        let err = new(json!({ "light_profile": { "enabled": true, "target_id": "bad id!" } }))
+            .unwrap_err();
         assert!(err.contains_key("light_profile"));
     }
 
@@ -644,6 +642,15 @@ mod tests {
             alarm.to_map()["light_profile"]["end_behavior"],
             json!("off")
         );
+    }
+
+    #[test]
+    fn accepts_a_guide_light_profile_without_a_target() {
+        let alarm = new(json!({ "light_profile": { "enabled": true, "end_behavior": "off" } }))
+            .unwrap();
+        assert!(alarm.light_profile.enabled);
+        assert_eq!(alarm.light_profile.target_id, None);
+        assert_eq!(alarm.light_profile.end_behavior, EndBehavior::Off);
     }
 
     #[test]

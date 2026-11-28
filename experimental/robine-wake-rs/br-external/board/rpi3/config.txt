@@ -11,8 +11,18 @@ gpu_mem=16
 # Note: merus-amp (InnoMaker MA12070P Mini HAT) uses GPIO 14 (enable) and GPIO 15 (mute),
 # so UART must remain disabled on [pi02] to avoid a pinmux conflict.
 [pi3]
+# HiFiBerry DAC+: the PCM512x codec is controlled over I2C (as v1).
+dtparam=i2c_arm=on
 dtoverlay=hifiberry-dacplus
+# GPIO 14/15: the guide light's ESP32 (ttyAMA0 with disable-bt below).
 enable_uart=1
+# Board LEDs off at night, as v1 (PWR, ACT, Ethernet).
+dtparam=pwr_led_trigger=none
+dtparam=pwr_led_activelow=off
+dtparam=act_led_trigger=none
+dtparam=act_led_activelow=off
+dtparam=eth_led0=14
+dtparam=eth_led1=14
 [pi02]
 dtoverlay=merus-amp
 enable_uart=0

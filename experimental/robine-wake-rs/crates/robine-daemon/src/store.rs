@@ -619,4 +619,27 @@ mod tests {
         assert!(store.get_button("b1").is_none());
         assert_eq!(store.raw("sessions"), json!([]));
     }
+
+    /// A file written by the v1 (Elixir) app, as `make restore-v1` copies it.
+    #[test]
+    fn loads_the_v1_settings_file() {
+        let path = scratch_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, include_str!("../tests/fixtures/v1_robine_wake.json")).unwrap();
+        let store = open(&path);
+        assert!(store.degraded().is_none());
+
+        let alarms = store.list();
+        assert_eq!(alarms.len(), 2, "no v1 alarm may be dropped");
+        let weekdays = alarms.iter().find(|a| a.id == "alarm-v1-weekdays").unwrap();
+        assert_eq!(weekdays.sound_id, "jungle_sunrise");
+        assert_eq!(weekdays.prewake_seconds, 1200);
+        assert!(weekdays.light_profile.enabled);
+        assert_eq!(
+            weekdays.light_profile.end_behavior,
+            robine_core::alarm::EndBehavior::Off
+        );
+        assert!(alarms.iter().any(|a| a.id == "alarm-v1-once"));
+        assert!(store.get_smartphone_dismiss_enabled());
+    }
 }

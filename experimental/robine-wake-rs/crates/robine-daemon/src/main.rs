@@ -9,6 +9,7 @@ mod cli;
 mod clock;
 mod command;
 mod events;
+mod guide_light;
 mod http;
 mod lora;
 mod mcp;
@@ -23,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use audio::AudioSink;
+use audio::{AlsaConfig, AlsaOutput, AudioSink};
 use clock::Clock;
 use command::CommandHandler;
 use events::EventStream;
@@ -72,13 +73,24 @@ async fn run_daemon(port: u16) {
     let sounds_for_store = Sounds::with_custom(&sounds_dir, &custom_sounds_dir);
     let store = Arc::new(Store::open(&data, move |id| sounds_for_store.available(id)));
     let clock = Arc::new(Clock::new());
-    let audio = Arc::new(AudioSink::new());
+    if let Err(e) = sounds.ensure_default() {
+        eprintln!("warning: cannot write the default alarm sound: {e}");
+    }
+    // ROBINE_AUDIO=alsa drives the speaker; otherwise commands are only recorded.
+    let audio = match std::env::var("ROBINE_AUDIO").as_deref() {
+        Ok("alsa") => {
+            let config = AlsaConfig::from_env();
+            eprintln!("  audio  alsa {} ({})", config.device, config.control);
+            Arc::new(AudioSink::new().with_output(AlsaOutput::new(config, sounds.clone())))
+        }
+        _ => Arc::new(AudioSink::new()),
+    };
     let events = EventStream::new();
-    let sessions = Arc::new(SessionManager::new(
-        audio.clone(),
-        store.clone(),
-        events.clone(),
-    ));
+    let guide_light = guide_light::GuideLight::from_env();
+    let sessions = Arc::new(
+        SessionManager::new(audio.clone(), store.clone(), events.clone())
+            .with_guide_light(guide_light.clone()),
+    );
     let lora = Arc::new(lora::LoraService::new(
         store.clone(),
         sessions.clone(),
@@ -89,15 +101,18 @@ async fn run_daemon(port: u16) {
     // Generate AirPlay configuration if /run is writable (AUD-002)
     let _ = audio::generate_shairport_config(std::path::Path::new("/run/shairport-sync.conf"));
 
-    let commands = Arc::new(CommandHandler::with_lora(
-        store.clone(),
-        sessions.clone(),
-        clock.clone(),
-        sounds.clone(),
-        audio.clone(),
-        events.clone(),
-        Some(lora.clone()),
-    ));
+    let commands = Arc::new(
+        CommandHandler::with_lora(
+            store.clone(),
+            sessions.clone(),
+            clock.clone(),
+            sounds.clone(),
+            audio.clone(),
+            events.clone(),
+            Some(lora.clone()),
+        )
+        .with_guide_light(guide_light.clone()),
+    );
     let scheduler = Arc::new(Scheduler::new(
         store.clone(),
         clock.clone(),

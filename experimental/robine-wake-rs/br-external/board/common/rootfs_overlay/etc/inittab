@@ -13,8 +13,9 @@ null::sysinit:/bin/ln -sf /proc/self/fd/2 /dev/stderr
 # Services: the daemon, SSH and NTP live under /etc/service.
 ::respawn:/usr/bin/runsvdir -P /etc/service
 
-# Serial console for recovery.
-console::respawn:/sbin/getty -L console 0 vt100
+# Serial console for recovery, unless the UART carries the guide light
+# (robine-console).
+console::respawn:/usr/sbin/robine-console
 
 ::shutdown:/usr/bin/sv -w 10 force-stop /etc/service/*
 ::shutdown:/etc/init.d/rcK

@@ -19,7 +19,8 @@ for service in "$TARGET_DIR"/etc/service/*; do
 		ln -sfn "/run/runit/supervise.$name.log" "$service/log/supervise"
 	fi
 done
-chmod 0755 "$TARGET_DIR"/etc/init.d/S05data "$TARGET_DIR"/etc/init.d/S06clock
+chmod 0755 "$TARGET_DIR"/etc/init.d/S05data "$TARGET_DIR"/etc/init.d/S06clock \
+	"$TARGET_DIR"/usr/sbin/robine-console
 
 # Persistent mount point and root's SSH keys on /data.
 mkdir -p "$TARGET_DIR/data"

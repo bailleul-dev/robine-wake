@@ -133,6 +133,20 @@ impl Sounds {
         }
     }
 
+    /// Writes the default alarm tone (`<custom>/default.wav`) unless a valid
+    /// one is there, as v1's `SoundLibrary.ensure_default`: an alarm whose
+    /// sound is missing still has something to ring with.
+    pub fn ensure_default(&self) -> std::io::Result<()> {
+        let path = self.custom_directory.join("default.wav");
+        if inspect_wave_file(&path).is_ok() {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.custom_directory)?;
+        let temporary = self.custom_directory.join("default.wav.tmp");
+        fs::write(&temporary, default_tone_wav())?;
+        fs::rename(&temporary, &path)
+    }
+
     /// List all sounds (bundled + custom), sorted by source rank then title.
     pub fn list(&self) -> Vec<Value> {
         let mut sounds = Vec::new();
@@ -402,6 +416,43 @@ pub fn parse_wave(
     Ok(map)
 }
 
+/// v1's default tone: 4 s of 440 Hz, mono 16-bit 44.1 kHz, 150 ms fade-in.
+pub fn default_tone_wav() -> Vec<u8> {
+    const RATE: u32 = 44_100;
+    let samples = RATE as usize * 4;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for index in 0..samples {
+        let envelope = (index as f64 / (RATE as f64 * 0.15)).min(1.0);
+        let angle = 2.0 * std::f64::consts::PI * 440.0 * index as f64 / RATE as f64;
+        let value = (angle.sin() * 11_000.0 * envelope).round() as i16;
+        pcm.extend_from_slice(&value.to_le_bytes());
+    }
+    wave_from_pcm(RATE, 1, pcm)
+}
+
+fn wave_from_pcm(sample_rate: u32, channels: u16, pcm: Vec<u8>) -> Vec<u8> {
+    let data_size = pcm.len() as u32;
+    let byte_rate = sample_rate * (channels as u32) * 2;
+    let block_align = channels * 2;
+
+    let mut wave = Vec::with_capacity(44 + pcm.len());
+    wave.extend_from_slice(b"RIFF");
+    wave.extend_from_slice(&(36 + data_size).to_le_bytes());
+    wave.extend_from_slice(b"WAVE");
+    wave.extend_from_slice(b"fmt ");
+    wave.extend_from_slice(&16u32.to_le_bytes());
+    wave.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wave.extend_from_slice(&channels.to_le_bytes());
+    wave.extend_from_slice(&sample_rate.to_le_bytes());
+    wave.extend_from_slice(&byte_rate.to_le_bytes());
+    wave.extend_from_slice(&block_align.to_le_bytes());
+    wave.extend_from_slice(&16u16.to_le_bytes()); // 16-bit
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&data_size.to_le_bytes());
+    wave.extend_from_slice(&pcm);
+    wave
+}
+
 /// Create a valid PCM WAV byte vector for testing or synthetic sound generation.
 #[allow(dead_code)]
 pub fn create_test_wav(
@@ -422,27 +473,7 @@ pub fn create_test_wav(
         }
     }
 
-    let data_size = pcm.len() as u32;
-    let byte_rate = sample_rate * (channels as u32) * 2;
-    let block_align = channels * 2;
-
-    let mut wave = Vec::with_capacity(44 + pcm.len());
-    wave.extend_from_slice(b"RIFF");
-    wave.extend_from_slice(&(36 + data_size).to_le_bytes());
-    wave.extend_from_slice(b"WAVE");
-    wave.extend_from_slice(b"fmt ");
-    wave.extend_from_slice(&16u32.to_le_bytes());
-    wave.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wave.extend_from_slice(&channels.to_le_bytes());
-    wave.extend_from_slice(&sample_rate.to_le_bytes());
-    wave.extend_from_slice(&byte_rate.to_le_bytes());
-    wave.extend_from_slice(&block_align.to_le_bytes());
-    wave.extend_from_slice(&16u16.to_le_bytes()); // 16-bit
-    wave.extend_from_slice(b"data");
-    wave.extend_from_slice(&data_size.to_le_bytes());
-    wave.extend_from_slice(&pcm);
-
-    wave
+    wave_from_pcm(sample_rate, channels, pcm)
 }
 
 #[cfg(test)]

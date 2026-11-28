@@ -9,3 +9,7 @@ CONFIG_BCM2835_WDT=y
 # QEMU raspi3b has no LAN9514: networking goes through usb-net (QA-003)
 CONFIG_USB_USBNET=y
 CONFIG_USB_NET_CDCETHER=y
+# Plain .ko files: BusyBox modprobe cannot read .ko.xz, and the modalias
+# coldplug (S10mdev) loads Wi-Fi (brcmfmac) and the HAT's sound card with it.
+# The squashfs root is compressed anyway.
+# CONFIG_MODULE_COMPRESS is not set

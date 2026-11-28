@@ -6,17 +6,44 @@ TARGET_DIR=$1
 BOARD_DIR=$(cd "$(dirname "$0")" && pwd)
 FWUP="$HOST_DIR/bin/fwup"
 
-# Ed25519 key pair for signed updates (OPS-001.1). Production builds point
-# ROBINE_FWUP_KEY_DIR at a directory holding fwup-key.pub and fwup-key.priv;
-# otherwise a development pair is generated once under output/keys.
-KEY_DIR=${ROBINE_FWUP_KEY_DIR:-$BOARD_DIR/../../../output/keys}
-if [ ! -f "$KEY_DIR/fwup-key.pub" ]; then
-	echo "Generating a development firmware signing key in $KEY_DIR"
-	mkdir -p "$KEY_DIR"
-	(cd "$KEY_DIR" && "$FWUP" -g)
-	chmod 0600 "$KEY_DIR/fwup-key.priv"
+# Ed25519 key pair for signed updates (OPS-001.1), resolved by fwup-key.sh:
+# the v1 release key (ROBINE_FWUP_PRIVATE_KEY), a ROBINE_FWUP_KEY_DIR, or a
+# development pair generated once under output/keys.
+. "$BOARD_DIR/fwup-key.sh"
+install -D -m 0644 "$FWUP_PUBLIC_KEY" "$TARGET_DIR/etc/robine-wake/fwup-key.pub"
+
+# Wi-Fi from the build environment (ROBINE_WIFI_SSID / ROBINE_WIFI_PASSPHRASE,
+# as v1). /data/network/wpa_supplicant.conf, when present, takes precedence.
+rm -f "$TARGET_DIR/etc/wpa_supplicant.conf"
+if [ -n "${ROBINE_WIFI_SSID:-}" ]; then
+	ssid_bytes=$(printf %s "$ROBINE_WIFI_SSID" | wc -c)
+	psk_bytes=$(printf %s "${ROBINE_WIFI_PASSPHRASE:-}" | wc -c)
+	if [ "$ssid_bytes" -gt 32 ] || [ "$psk_bytes" -lt 8 ] || [ "$psk_bytes" -gt 63 ]; then
+		echo "ROBINE_WIFI_SSID is 1-32 bytes and ROBINE_WIFI_PASSPHRASE 8-63 bytes" >&2
+		exit 1
+	fi
+	case "$ROBINE_WIFI_SSID$ROBINE_WIFI_PASSPHRASE" in
+		*'"'*|*'\\'*)
+			echo "ROBINE_WIFI_SSID / ROBINE_WIFI_PASSPHRASE: no \" or \\ characters" >&2
+			exit 1
+			;;
+	esac
+	umask 077
+	cat > "$TARGET_DIR/etc/wpa_supplicant.conf" <<-WPA
+	ctrl_interface=/var/run/wpa_supplicant
+	update_config=0
+
+	network={
+		ssid="$ROBINE_WIFI_SSID"
+		psk="$ROBINE_WIFI_PASSPHRASE"
+		key_mgmt=WPA-PSK
+	}
+	WPA
+	umask 022
+	echo "Wi-Fi: $ROBINE_WIFI_SSID"
+else
+	echo "Wi-Fi: not configured (ROBINE_WIFI_SSID unset), Ethernet only"
 fi
-install -D -m 0644 "$KEY_DIR/fwup-key.pub" "$TARGET_DIR/etc/robine-wake/fwup-key.pub"
 
 mkdir -p "$TARGET_DIR/usr/share/fwup"
 ROBINE_BOARD_DIR=$BOARD_DIR ROBINE_FW_VERSION=${ROBINE_FW_VERSION:-0.0.0-dev} \

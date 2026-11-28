@@ -5,7 +5,7 @@
 //! on audio, persistence, and SSE event streaming.
 
 use chrono::{DateTime, Utc};
-use robine_core::alarm::Alarm;
+use robine_core::alarm::{Alarm, EndBehavior};
 use robine_core::session::{
     DismissSource, SessionConfig, SessionEffect, SessionError, SessionEvent, SessionStatus,
     WakeSession,
@@ -16,13 +16,23 @@ use std::sync::{Arc, Mutex};
 
 use crate::audio::AudioSink;
 use crate::events::EventStream;
+use crate::guide_light::GuideLight;
 use crate::store::Store;
+
+/// What the strip does for the active session's alarm.
+#[derive(Clone, Copy, Debug)]
+struct LightPlan {
+    enabled: bool,
+    off_at_end: bool,
+}
 
 pub struct SessionManager {
     active: Arc<Mutex<Option<WakeSession>>>,
     audio: Arc<AudioSink>,
     store: Arc<Store>,
     events: EventStream,
+    light: Option<Arc<GuideLight>>,
+    light_plan: Mutex<Option<LightPlan>>,
 }
 
 impl SessionManager {
@@ -32,7 +42,23 @@ impl SessionManager {
             audio,
             store,
             events,
+            light: None,
+            light_plan: Mutex::new(None),
         }
+    }
+
+    /// The `guide_light` entry of `/health`.
+    pub fn guide_light_status(&self) -> Value {
+        match &self.light {
+            Some(light) => light.status(),
+            None => json!({ "state": "not_configured" }),
+        }
+    }
+
+    /// Renders the alarms' dawn on the guide light.
+    pub fn with_guide_light(mut self, light: Option<Arc<GuideLight>>) -> Self {
+        self.light = light;
+        self
     }
 
     /// Trigger a session from an alarm (manual or scheduled trigger).
@@ -72,6 +98,12 @@ impl SessionManager {
             remote_dismiss_enabled: self.store.get_smartphone_dismiss_enabled(),
             light_target_id: alarm.light_profile.target_id.clone(),
         };
+
+        *self.light_plan.lock().unwrap() = Some(LightPlan {
+            enabled: alarm.light_profile.enabled,
+            // v1 has no restore: it turns the strip off as `off` does.
+            off_at_end: alarm.light_profile.end_behavior != EndBehavior::Leave,
+        });
 
         let mut session = WakeSession::new(session_id, config, now);
         let effects = session
@@ -188,6 +220,18 @@ impl SessionManager {
     }
 
     async fn dispatch_effects(&self, session: &WakeSession, effects: Vec<SessionEffect>) {
+        // The strong sound replaces the gentle one: the dawn is already over.
+        let escalated = effects.iter().any(|e| {
+            matches!(e, SessionEffect::PublishEvent { event, .. } if event == "gentle_wake_escalated")
+        });
+        for effect in &effects {
+            match effect {
+                SessionEffect::AudioPlay { .. } if !escalated => self.start_dawn(session),
+                SessionEffect::AudioStop { .. } => self.light_off_after(session),
+                _ => {}
+            }
+        }
+
         for effect in effects {
             match effect {
                 SessionEffect::PersistSession => {
@@ -210,6 +254,37 @@ impl SessionManager {
                 SessionEffect::PublishEvent { event, data } => {
                     self.events.publish(&event, Some(data));
                 }
+            }
+        }
+    }
+}
+
+impl SessionManager {
+    fn light_for_session(&self) -> Option<(&GuideLight, LightPlan)> {
+        let plan = (*self.light_plan.lock().unwrap())?;
+        let light = self.light.as_deref()?;
+        plan.enabled.then_some((light, plan))
+    }
+
+    /// The dawn spans the pre-wake and reaches daylight at the alarm time:
+    /// started late (snooze, restart), it runs only for what is left, down to
+    /// daylight at once (v1 `start_dawn`).
+    fn start_dawn(&self, session: &WakeSession) {
+        if let Some((light, _)) = self.light_for_session() {
+            let remaining = (session.config.target_time - Utc::now()).num_milliseconds();
+            light.start_program(json!({ "program": "dawn", "duration_ms": remaining.max(1) }));
+        }
+    }
+
+    /// Off while snoozed, and at the end when the alarm asks for it.
+    fn light_off_after(&self, session: &WakeSession) {
+        if let Some((light, plan)) = self.light_for_session() {
+            let ended = matches!(
+                session.status,
+                SessionStatus::Dismissed | SessionStatus::TimedOut
+            );
+            if session.status == SessionStatus::Snoozed || (ended && plan.off_at_end) {
+                light.start_program(json!({ "program": "off" }));
             }
         }
     }
@@ -239,7 +314,7 @@ pub fn session_json(session: &WakeSession) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robine_core::alarm::Alarm;
+    use robine_core::alarm::{Alarm, EndBehavior};
 
     fn test_alarm() -> Alarm {
         let input = json!({
@@ -300,5 +375,88 @@ mod tests {
         assert_eq!(dismissed["status"], json!("dismissed"));
         assert!(!audio.is_playing());
         assert!(manager.active_snapshot().is_none());
+    }
+
+    /// A guide light whose ESP32 answers everything and logs the programs.
+    struct RecordingLink {
+        programs: Arc<Mutex<Vec<Value>>>,
+        answer: Option<String>,
+    }
+
+    impl crate::guide_light::Link for RecordingLink {
+        fn flush_input(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+            let request: Value = serde_json::from_str(line).unwrap();
+            self.programs.lock().unwrap().push(request["body"].clone());
+            self.answer = Some(json!({ "id": request["id"], "status": "ok" }).to_string());
+            Ok(())
+        }
+        fn read_line(&mut self, _deadline: std::time::Instant) -> std::io::Result<Option<String>> {
+            Ok(self.answer.take())
+        }
+    }
+
+    #[tokio::test]
+    async fn renders_the_dawn_and_turns_the_light_off() {
+        let scratch = std::env::temp_dir().join(format!("mgr-light-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::open(scratch.join("db.json"), |_| true));
+        let programs = Arc::new(Mutex::new(Vec::new()));
+        let log = programs.clone();
+        let light = GuideLight::with_opener(
+            "fake".into(),
+            Box::new(move || {
+                Ok(Box::new(RecordingLink {
+                    programs: log.clone(),
+                    answer: None,
+                }) as Box<dyn crate::guide_light::Link>)
+            }),
+        );
+        let manager = SessionManager::new(Arc::new(AudioSink::new()), store, EventStream::new())
+            .with_guide_light(Some(light.clone()));
+
+        let mut alarm = test_alarm();
+        alarm.light_profile.enabled = true;
+        alarm.light_profile.end_behavior = EndBehavior::Off;
+        let now = Utc::now();
+        manager.trigger_alarm(&alarm, now).await.unwrap();
+        manager.snooze(now).await.unwrap();
+        manager.tick(now + chrono::Duration::seconds(301)).await;
+        manager.dismiss(DismissSource::Manual, now).await.unwrap();
+        // The light is serialized: once this answers, the programs went out.
+        light.request("light.get", json!({})).await.unwrap();
+
+        let programs = programs.lock().unwrap();
+        let names: Vec<&str> = programs[..4]
+            .iter()
+            .map(|p| p["program"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["dawn", "off", "dawn", "off"]);
+        assert!(programs[0]["duration_ms"].as_i64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn leaves_the_light_alone_when_the_alarm_has_none() {
+        let scratch = std::env::temp_dir().join(format!("mgr-nolight-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::open(scratch.join("db.json"), |_| true));
+        let programs = Arc::new(Mutex::new(Vec::new()));
+        let log = programs.clone();
+        let light = GuideLight::with_opener(
+            "fake".into(),
+            Box::new(move || {
+                Ok(Box::new(RecordingLink {
+                    programs: log.clone(),
+                    answer: None,
+                }) as Box<dyn crate::guide_light::Link>)
+            }),
+        );
+        let manager = SessionManager::new(Arc::new(AudioSink::new()), store, EventStream::new())
+            .with_guide_light(Some(light.clone()));
+        let now = Utc::now();
+        manager.trigger_alarm(&test_alarm(), now).await.unwrap();
+        manager.dismiss(DismissSource::Manual, now).await.unwrap();
+        light.request("light.get", json!({})).await.unwrap();
+        assert_eq!(programs.lock().unwrap().len(), 1, "only our light.get");
     }
 }

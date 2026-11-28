@@ -16,6 +16,7 @@ use std::time::Instant;
 use crate::audio::AudioSink;
 use crate::clock::Clock;
 use crate::events::EventStream;
+use crate::guide_light::GuideLight;
 use crate::lora::LoraService;
 use crate::session_manager::SessionManager;
 use crate::sounds::Sounds;
@@ -58,6 +59,7 @@ pub struct CommandHandler {
     sounds: Arc<Sounds>,
     audio: Arc<AudioSink>,
     lora: Option<Arc<LoraService>>,
+    light: Option<Arc<GuideLight>>,
     events: EventStream,
     cache: Mutex<HashMap<String, CacheEntry>>,
 }
@@ -91,9 +93,16 @@ impl CommandHandler {
             sounds,
             audio,
             lora,
+            light: None,
             events,
             cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Forwards the `light.*` operations to the guide light.
+    pub fn with_guide_light(mut self, light: Option<Arc<GuideLight>>) -> Self {
+        self.light = light;
+        self
     }
 
     /// Process a command envelope, consulting the idempotence cache first (API-002.2).
@@ -148,6 +157,7 @@ impl CommandHandler {
                     "guided_breathing": false,
                     "lora": self.lora.as_ref().map(|l| l.is_available()).unwrap_or(false),
                     "remote_button": true,
+                    "guide_light": self.light.is_some(),
                     "mcp": true,
                 }),
             ),
@@ -412,6 +422,19 @@ impl CommandHandler {
                 "capability_unavailable",
                 json!("guided breathing feature removed from v2 scope"),
             ),
+
+            // Forwarded to the ESP32, which renders the program on its strip.
+            "light.set" | "light.program" | "light.get" => match &self.light {
+                Some(light) => match light.request(&env.op, env.body.clone()).await {
+                    Ok(body) => ok(&env.id, body),
+                    Err(code) => err(&env.id, &code, Value::Null),
+                },
+                None => err(
+                    &env.id,
+                    "capability_unavailable",
+                    json!("no guide light configured"),
+                ),
+            },
 
             unknown => err(
                 &env.id,

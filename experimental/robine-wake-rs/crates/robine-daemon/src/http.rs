@@ -576,6 +576,8 @@ fn health_snapshot(app: &App) -> Value {
             "armed": app.scheduler.is_armed(),
         },
         "active_session": app.sessions.active_snapshot(),
+        "audio": app.audio.output_status(),
+        "guide_light": app.sessions.guide_light_status(),
         "experimental": {
             "note": "Robine Wake 2 - Phase 2 Autonomous Alarm Clock",
             "not_implemented": ["hue", "airplay", "bluetooth_audio", "lora", "mcp", "auth", "firmware"]

@@ -1,10 +1,10 @@
 #!/bin/sh
 # Wired and wireless networking (PLT-003): eth0 on the Pi, usb0 under QEMU,
-# and wlan0 via wpa_supplicant if configured.
+# and wlan0 via wpa_supplicant if configured. A configured Wi-Fi wins: the
+# Pi 3's eth0 exists even with no cable.
 exec 2>&1
 ip link set lo up
 
-# Start wpa_supplicant if wlan0 and a configuration exist
 WPA_CONF=
 for conf in /data/network/wpa_supplicant.conf /etc/wpa_supplicant.conf; do
 	if [ -f "$conf" ]; then
@@ -13,24 +13,35 @@ for conf in /data/network/wpa_supplicant.conf /etc/wpa_supplicant.conf; do
 	fi
 done
 
-if [ -n "$WPA_CONF" ] && [ -e /sys/class/net/wlan0 ] && command -v wpa_supplicant >/dev/null 2>&1; then
-	mkdir -p /var/run/wpa_supplicant
-	wpa_supplicant -B -i wlan0 -c "$WPA_CONF" 2>&1 || true
-fi
-
 iface=
 for attempt in $(seq 1 30); do
-	for candidate in eth0 end0 usb0 wlan0; do
-		if [ -e "/sys/class/net/$candidate" ]; then
-			iface=$candidate
-			break 2
-		fi
-	done
+	# brcmfmac brings wlan0 up a few seconds after boot: wait for it when
+	# Wi-Fi is configured, before falling back to a wired interface.
+	if [ -n "$WPA_CONF" ] && [ -e /sys/class/net/wlan0 ]; then
+		iface=wlan0
+		break
+	fi
+	if [ -z "$WPA_CONF" ] || [ "$attempt" -ge 15 ]; then
+		for candidate in eth0 end0 usb0; do
+			if [ -e "/sys/class/net/$candidate" ]; then
+				iface=$candidate
+				break 2
+			fi
+		done
+	fi
 	sleep 1
 done
 if [ -z "$iface" ]; then
 	echo "network: no network interface, retrying"
 	exec sleep 30
 fi
+
+if [ "$iface" = wlan0 ] && command -v wpa_supplicant >/dev/null 2>&1; then
+	mkdir -p /var/run/wpa_supplicant
+	# A previous run's supplicant (service restart) holds the interface.
+	killall wpa_supplicant 2>/dev/null && sleep 1
+	wpa_supplicant -B -i wlan0 -c "$WPA_CONF" 2>&1 || true
+fi
+
 ip link set "$iface" up
 exec udhcpc -f -i "$iface" -s /usr/share/udhcpc/default.script

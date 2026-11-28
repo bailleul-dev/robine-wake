@@ -1,6 +1,8 @@
 #!/bin/sh
 exec 2>&1
 . /etc/robine-wake/env
+# Board settings (audio output, guide light), from the board's overlay.
+[ -f /etc/robine-wake/env.board ] && . /etc/robine-wake/env.board
 
 bin=/usr/bin/robine-wake
 # Development images only: `make deploy` drops a binary in /data/dev (OPS-002).

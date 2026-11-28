@@ -41,14 +41,79 @@ make deploy HOST=localhost SSH_PORT=2222    # remplace le démon sans reconstrui
 ```
 
 `make deploy` ne fonctionne qu'avec une image en mode développement
-(`BR2_PACKAGE_ROBINE_WAKE_DEV_MODE`, actif dans les defconfigs actuels).
+(`BR2_PACKAGE_ROBINE_WAKE_DEV_MODE`). C'est le cas par défaut pour QEMU et
+rpi0. Pour rpi3, il faut construire avec `DEV=1`.
+
+## Déployer sur le Pi 3
+
+L'image rpi3 est une image de release : sans mode développement, et signée
+avec la clé de release de la v1 pour que le Pi fasse confiance à une seule clé.
+Elle fait sonner le haut-parleur du HAT (HiFiBerry DAC+, `mpg123` / `aplay`,
+volume par `amixer` comme la v1) et pilote la lumière guide sur l'UART du
+connecteur GPIO (`/dev/ttyAMA0`, Bluetooth coupé). AirPlay, l'audio Bluetooth
+et la LoRa ne sont pas encore gérés.
+
+Variables lues dans le `.env` à la racine du dépôt, comme pour la v1 :
+
+| Variable | Rôle |
+|---|---|
+| `ROBINE_FWUP_PRIVATE_KEY` | chemin de la clé privée fwup de la v1. Sa clé publique est `rootfs_overlay/etc/robine-wake/fwup-key.pub`. Elle est obligatoire sans `DEV=1`. |
+| `ROBINE_WIFI_SSID`, `ROBINE_WIFI_PASSPHRASE` | Wi-Fi intégré à l'image. Sans elles, la connexion passe par Ethernet uniquement. `/data/network/wpa_supplicant.conf` est prioritaire s'il existe. |
+
+### Passer de la v1 (Nerves) au Rust
+
+Les partitions diffèrent, donc `make update` ne peut pas faire ce passage :
+on réécrit la carte entière, `/data` compris.
+
+```sh
+make image BOARD=rpi3                      # output/rpi3/images/robine-wake.fw
+make backup-v1 HOST=robine-wake.local      # alarmes, réglages, sons → output/backup-v1/<date>
+# éteindre le Pi, mettre la carte SD dans le lecteur
+make burn BOARD=rpi3 DEVICE=/dev/sdX       # demande confirmation
+# remettre la carte, démarrer : le slot est validé après /health (fw-validate)
+make restore-v1 HOST=robine-wake.local     # dernière sauvegarde, ou BACKUP=output/backup-v1/<date>
+```
+
+`restore-v1` installe `robine_wake.json` dans `/data/robine-wake/`, que le
+démon Rust lit tel quel (`schema_version: 1`), et copie les sons importés dans
+`/data/sounds`. Les autres fichiers de la v1 sont gardés dans
+`/data/robine-wake/v1`.
+
+Vérifier ensuite :
+- `ssh root@robine-wake.local` ;
+- `curl http://robine-wake.local:4000/health`, qui doit montrer `audio.state` à
+  `available` et `guide_light.state` ;
+- une alarme réglée 2 minutes plus tard : elle sonne, le ruban fait l'aube, et
+  le dismiss arrête les deux.
+
+### Mises à jour suivantes
+
+```sh
+make image BOARD=rpi3
+make update BOARD=rpi3 HOST=robine-wake.local   # A/B signé, refusé pendant un réveil
+```
+
+Le nouveau slot démarre une fois en `tryboot`. Sans `/health` dans les
+120 s, le Pi revient de lui-même au slot précédent.
+
+### Revenir à la v1
+
+Flasher le firmware Nerves signé (`make burn-sd` à la racine du dépôt). Puis
+remettre la sauvegarde v1 dans `/data` par `sftp`.
+
+### Console série
+
+L'UART GPIO 14/15 sert à l'ESP32 de la lumière guide, donc il n'y a pas de
+getty dessus. Seuls les messages du noyau y passent, et l'ESP32 les ignore.
+Pour retrouver un login série avec l'ESP32 débranché : `touch /data/console`
+par SSH, puis redémarrer.
 
 ## Organisation
 
 ```text
 crates/robine-core/     domaine pur sans I/O (`no_std + alloc`, `std` par défaut)
 crates/robine-ports/    traits d'interface matérielle / système
-crates/robine-daemon/   démon Rust complet (HTTP, SSE, MCP, mDNS, audio, LoRa, CLI)
+crates/robine-daemon/   démon Rust complet (HTTP, SSE, MCP, mDNS, audio ALSA, lumière guide, LoRa, CLI)
 crates/robine-api/      protocole de commandes v1 de l'app (no_std), partagé par les firmwares
 crates/robine-airplay/  récepteur AirPlay 2 audio (no_std, sans E/S)
 crates/robine-airplay-bench/  banc d'essai AirPlay sur PC (développement)
