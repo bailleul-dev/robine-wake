@@ -229,6 +229,10 @@ impl Host {
         inner.light_failing = failing;
     }
 
+    pub fn http_port(&self) -> u16 {
+        self.config.http_port
+    }
+
     pub fn event_log(&self) -> &EventLog {
         &self.event_log
     }

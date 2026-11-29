@@ -115,40 +115,30 @@ fn redirect(to: &'static str) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, to)], "").into_response()
 }
 
-/// `error_response/1`: the HTTP status of a v1 reason.
-fn error_status(code: &str) -> u16 {
-    match code {
-        "not_found" => 404,
+/// `error_response/1`: the HTTP status and code of a v1 reason.
+fn error_response(reason: &str) -> (u16, &str) {
+    match reason {
+        "not_found" => (404, "not_found"),
         "revision_conflict" | "active_session" | "no_active_session" | "smartphone_dismiss_setting_locked"
-        | "snooze_limit" | "snooze_disabled" => 409,
-        "smartphone_dismiss_disabled" => 403,
-        "rate_limited" => 429,
-        "remote_button_not_paired" | "pairing_window_closed" => 404,
+        | "snooze_limit" | "snooze_disabled" => (409, reason),
+        "smartphone_dismiss_disabled" => (403, reason),
+        "rate_limited" => (429, reason),
+        "remote_button_not_paired" | "pairing_window_closed" => (404, reason),
         "invalid_pairing_duration" | "invalid_button_id" | "invalid_button_name" | "invalid_remote_button_counter"
-        | "invalid_remote_button_signature" | "invalid_remote_button_command" => 422,
+        | "invalid_remote_button_signature" | "invalid_remote_button_command" => (422, reason),
+        "camera_not_detected" | "rpicam_still_not_found" | "use_submit_frame_on_host" => {
+            (503, "capability_unavailable")
+        }
         "invalid_sound" | "invalid_sound_id" | "invalid_size_or_digest" | "invalid_wave" | "not_pcm"
         | "unsupported_channels" | "unsupported_sample_rate" | "unsupported_bit_depth" | "invalid_format_sizes"
-        | "invalid_file_sizes" => 422,
-        "validation_failed" => 422,
-        _ => 500,
+        | "invalid_file_sizes" => (422, "invalid_sound"),
+        _ => (500, "internal_error"),
     }
 }
 
 /// `api_error/2` for a reason given as a v1 atom.
 fn api_error_code(reason: &str) -> Response {
-    let status = error_status(reason);
-    let code = match status {
-        422 if reason.starts_with("invalid_") && reason != "invalid_pairing_duration"
-            && !reason.starts_with("invalid_button") && !reason.starts_with("invalid_remote") =>
-        {
-            "invalid_sound"
-        }
-        422 if matches!(reason, "not_pcm" | "unsupported_channels" | "unsupported_sample_rate" | "unsupported_bit_depth") => {
-            "invalid_sound"
-        }
-        500 => "internal_error",
-        _ => reason,
-    };
+    let (status, code) = error_response(reason);
     json(status, json!({ "error": { "code": code, "details": reason } }))
 }
 
@@ -303,23 +293,28 @@ async fn mcp_get() -> Response {
     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], "").into_response()
 }
 
-/// `same_origin?/2`: scheme, host and port of the request.
-fn same_origin(headers: &HeaderMap, origin: &str) -> bool {
+/// `same_origin?/2`: the scheme (plain HTTP here), the host of the Host
+/// header and the port the server listens on.
+fn same_origin(headers: &HeaderMap, origin: &str, listen_port: u16) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|value| value.to_str().ok()) else {
         return false;
     };
-    let Some(rest) = origin.strip_prefix("http://") else { return false };
-    if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+    let request_host = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    let (scheme, rest) = match origin.split_once("://") {
+        Some((scheme @ ("http" | "https"), rest)) => (scheme, rest),
+        _ => return false,
+    };
+    if scheme != "http" || rest.is_empty() || rest.contains(['/', '?', '#']) {
         return false;
     }
-    let with_port = |value: &str| {
-        if value.contains(':') {
-            value.to_ascii_lowercase()
-        } else {
-            format!("{}:80", value.to_ascii_lowercase())
-        }
+    let (name, port) = match rest.rsplit_once(':') {
+        Some((name, port)) => match port.parse::<u16>() {
+            Ok(port) => (name, port),
+            Err(_) => return false,
+        },
+        None => (rest, 80),
     };
-    with_port(rest) == with_port(host)
+    name.eq_ignore_ascii_case(request_host) && port == listen_port
 }
 
 async fn mcp_post(
@@ -334,7 +329,7 @@ async fn mcp_post(
         [] => {}
         [origin] => {
             let origin = origin.to_str().unwrap_or_default();
-            if !same_origin(&headers, origin) && !app.mcp_allowed_origins.iter().any(|allowed| allowed == origin) {
+            if !same_origin(&headers, origin, app.host.http_port()) && !app.mcp_allowed_origins.iter().any(|allowed| allowed == origin) {
                 return json(403, json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32_000, "message": "Origin not allowed" } }));
             }
         }
@@ -650,5 +645,32 @@ async fn factory_reset(State(app): State<Shared>, bytes: Bytes) -> Response {
     match call(&app, "device.factory_reset", json!({ "confirmation": "RESET" })).await {
         Ok(_) => json(200, json!({ "state": "factory_reset", "next": "/" })),
         Err(error) => api_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasons_map_to_the_router_statuses() {
+        assert_eq!(error_response("not_found"), (404, "not_found"));
+        assert_eq!(error_response("snooze_limit"), (409, "snooze_limit"));
+        assert_eq!(error_response("smartphone_dismiss_disabled"), (403, "smartphone_dismiss_disabled"));
+        assert_eq!(error_response("pairing_window_closed"), (404, "pairing_window_closed"));
+        assert_eq!(error_response("not_pcm"), (422, "invalid_sound"));
+        assert_eq!(error_response("camera_not_detected"), (503, "capability_unavailable"));
+        assert_eq!(error_response("light_timeout"), (500, "internal_error"));
+    }
+
+    #[test]
+    fn mcp_same_origin_follows_the_host_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "Robine-Wake.local:4000".parse().unwrap());
+        assert!(same_origin(&headers, "http://robine-wake.local:4000", 4000));
+        assert!(!same_origin(&headers, "http://robine-wake.local", 4000), "port 80 is not the server's");
+        assert!(!same_origin(&headers, "http://evil.example:4000", 4000));
+        assert!(!same_origin(&headers, "https://robine-wake.local:4000", 4000), "the server is plain HTTP");
+        assert!(!same_origin(&headers, "http://robine-wake.local:4000/x", 4000));
     }
 }
