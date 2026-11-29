@@ -4,7 +4,12 @@ exec 2>&1
 keys=/data/ssh
 for type in ed25519 ecdsa; do
 	key="$keys/dropbear_${type}_host_key"
-	[ -f "$key" ] || dropbearkey -t "$type" -f "$key" >/dev/null
+	if [ ! -f "$key" ]; then
+		dropbearkey -t "$type" -f "$key.tmp" >/dev/null && mv -f "$key.tmp" "$key"
+		# The Pi is often unplugged rather than shut down: a key still in
+		# the page cache would be lost and replaced on the next boot.
+		sync
+	fi
 done
 exec dropbear -F -E -s -g \
 	-r "$keys/dropbear_ed25519_host_key" \
