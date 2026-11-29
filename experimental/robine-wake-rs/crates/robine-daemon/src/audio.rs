@@ -246,12 +246,13 @@ impl AudioPort for AudioSink {
         let safe_gain = {
             let mut state = self.inner.lock().unwrap();
 
-            // Ignore gain changes for non-active sessions
-            if state.active_session_id.as_deref() != Some(session_id) {
-                return Ok(());
+            // Audio.set_gain/2: only the active session, with a gain in 0..100
+            // (audio_safety_ceiling 100); anything else is a stale session.
+            if state.active_session_id.as_deref() != Some(session_id) || !(0..=100).contains(&gain) {
+                return Err("stale_session".to_string());
             }
 
-            let safe_gain = gain.clamp(0, 100);
+            let safe_gain = gain;
             state.current_gain = safe_gain;
             state.history.push(AudioRecord {
                 session_id: session_id.to_string(),
@@ -780,8 +781,9 @@ mod tests {
         let sink = AudioSink::new();
         sink.play("sess-active", "alarm_sound", 50).await.unwrap();
 
-        // Stale session commands are ignored
-        sink.set_gain("sess-old", 90).await.unwrap();
+        // Stale session commands are refused (Audio.set_gain/2) and change nothing.
+        assert_eq!(sink.set_gain("sess-old", 90).await.unwrap_err(), "stale_session");
+        assert_eq!(sink.set_gain("sess-active", 101).await.unwrap_err(), "stale_session");
         assert_eq!(sink.current_gain(), 50);
 
         sink.stop("sess-old").await.unwrap();
