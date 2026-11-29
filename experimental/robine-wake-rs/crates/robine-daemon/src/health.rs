@@ -16,7 +16,7 @@ pub struct Inputs {
     /// `Scheduler.status().next` values.
     pub next_occurrences: Vec<String>,
     pub audio: Value,
-    pub ipv4: Vec<[u8; 4]>,
+    pub interfaces: Vec<(String, [u8; 4])>,
     pub night_radio: Value,
     pub storage_error: Option<String>,
     pub active_session: Value,
@@ -41,15 +41,25 @@ fn audio(output: &Value) -> Value {
 }
 
 /// `Network.status/0` (system driver), annotated by the night radio.
-fn network(ipv4: &[[u8; 4]], night_radio: &Value) -> Value {
-    let addresses: Vec<String> = ipv4.iter().map(|[a, b, c, d]| format!("{a}.{b}.{c}.{d}")).collect();
-    if addresses.is_empty() {
+/// `Network.status/0` over the system driver: an interface with a
+/// non-loopback IPv4 address is connected; a link lost to the quiet window
+/// is `silenced`, not degraded.
+fn network(interfaces: &[(String, [u8; 4])], night_radio: &Value) -> Value {
+    let mut names: Vec<&str> = interfaces.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort();
+    names.dedup();
+    let mut addresses: Vec<[u8; 4]> =
+        interfaces.iter().map(|(_, address)| *address).filter(|address| address[..2] != [169, 254]).collect();
+    addresses.sort();
+    addresses.dedup();
+    let addresses: Vec<String> = addresses.iter().map(|[a, b, c, d]| format!("{a}.{b}.{c}.{d}")).collect();
+    if names.is_empty() {
         if night_radio["state"] == "silenced" {
-            return json!({ "state": "silenced", "reason": "night_radio", "ipv4_addresses": [] });
+            return json!({ "state": "silenced", "reason": "night_radio", "interfaces": [], "ipv4_addresses": [] });
         }
-        return json!({ "state": "degraded", "reason": "no_address", "ipv4_addresses": [] });
+        return json!({ "state": "degraded", "reason": "network_unavailable", "interfaces": [], "ipv4_addresses": [] });
     }
-    json!({ "state": "available", "ipv4_addresses": addresses })
+    json!({ "state": "available", "interfaces": names, "ipv4_addresses": addresses })
 }
 
 struct FirmwareCache {
@@ -145,7 +155,7 @@ fn updates(inputs: &Inputs) -> Value {
 pub fn snapshot(inputs: Inputs) -> Value {
     let clock = inputs.clock.clone();
     let audio = audio(&inputs.audio);
-    let network = network(&inputs.ipv4, &inputs.night_radio);
+    let network = network(&inputs.interfaces, &inputs.night_radio);
     let storage_degraded = inputs.storage_error.is_some();
 
     // health_state/7: scheduler and settings errors are unhealthy; the
@@ -202,7 +212,7 @@ mod tests {
             clock: json!({}),
             next_occurrences: Vec::new(),
             audio: json!({}),
-            ipv4: Vec::new(),
+            interfaces: Vec::new(),
             night_radio: json!({}),
             storage_error: None,
             active_session: Value::Null,
@@ -210,6 +220,17 @@ mod tests {
             metrics: json!({}),
             authentication: json!({ "state": "available" }),
         }
+    }
+
+    #[test]
+    fn network_status_follows_the_system_driver() {
+        let interfaces = vec![("wlan0".to_string(), [192, 168, 1, 154]), ("eth0".to_string(), [169, 254, 3, 1])];
+        assert_eq!(
+            network(&interfaces, &json!({})),
+            json!({ "state": "available", "interfaces": ["eth0", "wlan0"], "ipv4_addresses": ["192.168.1.154"] })
+        );
+        assert_eq!(network(&[], &json!({}))["reason"], "network_unavailable");
+        assert_eq!(network(&[], &json!({ "state": "silenced" }))["state"], "silenced");
     }
 
     #[test]

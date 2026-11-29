@@ -347,7 +347,7 @@ impl Host {
             clock: self.clock.status(),
             next_occurrences: Vec::new(),
             audio: self.audio.output_status(),
-            ipv4: ipv4_addresses(),
+            interfaces: interface_addresses(),
             night_radio,
             storage_error,
             active_session,
@@ -466,8 +466,8 @@ pub fn start_ticker(host: Arc<Host>) {
         .expect("cannot start the ticker");
 }
 
-/// IPv4 addresses of the up, non-loopback interfaces (`Network.status/0`).
-pub fn ipv4_addresses() -> Vec<[u8; 4]> {
+/// The IPv4 address of each interface, loopback excluded (`:inet.getifaddrs/0`).
+pub fn interface_addresses() -> Vec<(String, [u8; 4])> {
     let mut addresses = Vec::new();
     unsafe {
         let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -481,13 +481,27 @@ pub fn ipv4_addresses() -> Vec<[u8; 4]> {
             if entry.ifa_addr.is_null() || (*entry.ifa_addr).sa_family as i32 != libc::AF_INET {
                 continue;
             }
-            if entry.ifa_flags & libc::IFF_LOOPBACK as u32 != 0 || entry.ifa_flags & libc::IFF_UP as u32 == 0 {
+            let address = &*(entry.ifa_addr as *const libc::sockaddr_in);
+            let octets = u32::from_be(address.sin_addr.s_addr).to_be_bytes();
+            if octets[0] == 127 {
                 continue;
             }
-            let address = &*(entry.ifa_addr as *const libc::sockaddr_in);
-            addresses.push(u32::from_be(address.sin_addr.s_addr).to_be_bytes());
+            let name = std::ffi::CStr::from_ptr(entry.ifa_name).to_string_lossy().into_owned();
+            addresses.push((name, octets));
         }
         libc::freeifaddrs(list);
     }
+    addresses
+}
+
+/// `ipv4_addresses/1` of the system network driver: link-local excluded.
+pub fn ipv4_addresses() -> Vec<[u8; 4]> {
+    let mut addresses: Vec<[u8; 4]> = interface_addresses()
+        .into_iter()
+        .map(|(_, address)| address)
+        .filter(|address| address[..2] != [169, 254])
+        .collect();
+    addresses.sort();
+    addresses.dedup();
     addresses
 }
