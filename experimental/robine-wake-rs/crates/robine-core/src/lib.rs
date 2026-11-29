@@ -20,6 +20,6 @@ pub use alarm::{Alarm, DismissPolicy, EndBehavior, Errors, LightProfile, Snooze,
 pub use nap::{build_nap_payload, ramp_seconds_for_duration, select_template_alarm, NAP_ALARM_ID};
 pub use remote_button::{ButtonError, ButtonResult, PairedButton};
 pub use session::{
-    DismissSource, RingingPhase, SessionConfig, SessionEffect, SessionError, SessionEvent,
-    SessionStatus, WakeSession,
+    AudioPhase, DismissSource, Presence, SessionConfig, SessionEffect, SessionError,
+    SessionEvent, SessionStatus, SessionTiming, TerminalReason, WakeSession,
 };

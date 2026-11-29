@@ -378,3 +378,26 @@ fn untrusted_clock_never_fires_alarms() {
     assert!(device.tick(&later).events.is_empty());
     assert!(device.audio().is_none());
 }
+
+#[test]
+fn a_silent_speaker_fails_safe_until_a_snooze_retries_it() {
+    let mut device = Device::new(platform());
+    let now = monday();
+    let mut alarm = app_alarm(None);
+    alarm["snooze"] = json!({ "enabled": true, "duration_seconds": 60 });
+    let id = ok(command(&mut device, now, "alarm.create", alarm))["id"].clone();
+    ok(command(&mut device, now, "alarm.trigger_strong", json!({ "alarm_id": id })));
+    let session = ok(command(&mut device, now, "session.get", json!({})));
+    assert_eq!(session["active_session"]["audio_phase"], "strong");
+
+    let outcome = device.audio_failed("no_device", &ctx(now));
+    assert_eq!(outcome.events, vec![SESSION_CHANGED]);
+    assert!(device.audio().is_none());
+    let session = ok(command(&mut device, now, "session.get", json!({})));
+    assert_eq!(session["active_session"]["state"], "failed_safe");
+
+    let snoozed = ok(command(&mut device, now, "session.snooze", json!({})));
+    assert_eq!(snoozed["state"], "snoozed");
+    device.tick(&ctx(now + Duration::seconds(60)));
+    assert_eq!(device.audio().unwrap().sound_id, "wake_up_call");
+}

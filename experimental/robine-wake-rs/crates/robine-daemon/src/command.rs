@@ -272,7 +272,7 @@ impl CommandHandler {
                 Err(e) => err(&env.id, &e, json!(e)),
             },
 
-            "session.dismiss" => match self.sessions.dismiss(DismissSource::RemoteApi, now).await {
+            "session.dismiss" => match self.sessions.dismiss(DismissSource::Smartphone, now).await {
                 Ok(session) => ok(&env.id, json!({ "session": session })),
                 Err(e) => err(&env.id, &e, json!(e)),
             },

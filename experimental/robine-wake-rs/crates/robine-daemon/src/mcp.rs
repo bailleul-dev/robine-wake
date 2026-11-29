@@ -327,7 +327,7 @@ impl McpHandler {
             "dismiss_session" => {
                 match self
                     .sessions
-                    .dismiss(robine_core::session::DismissSource::RemoteApi, now)
+                    .dismiss(robine_core::session::DismissSource::Mcp, now)
                     .await
                 {
                     Ok(session) => tool_success(json!({ "session": session })),

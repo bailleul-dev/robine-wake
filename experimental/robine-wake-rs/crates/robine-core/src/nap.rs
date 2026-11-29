@@ -12,7 +12,7 @@ use chrono::{DateTime, Datelike, Timelike, Utc};
 use chrono_tz::Tz;
 use serde_json::{json, Value};
 
-use crate::alarm::{Alarm, EndBehavior, Errors, LightProfile, VolumeProfile};
+use crate::alarm::{Alarm, Errors, LightProfile, VolumeProfile};
 
 pub const NAP_ALARM_ID: &str = "nap";
 pub const MAXIMUM_RAMP_SECONDS: i64 = 120;
@@ -71,9 +71,7 @@ pub fn build_nap_payload(
         Some(t) => {
             let mut vp = t.volume_profile.clone();
             vp.ramp_seconds = ramp_seconds;
-            let mut lp = t.light_profile.clone();
-            lp.ramp_seconds = ramp_seconds;
-            (t.sound_id.clone(), t.strong_sound_id.clone(), vp, lp)
+            (t.sound_id.clone(), t.strong_sound_id.clone(), vp, t.light_profile.clone())
         }
         None => {
             let vp = VolumeProfile {
@@ -82,16 +80,8 @@ pub fn build_nap_payload(
                 strong: 85,
                 ramp_seconds,
             };
-            let lp = LightProfile {
-                enabled: false,
-                target_id: None,
-                target_name: None,
-                start_brightness: 1,
-                end_brightness: 100,
-                ramp_seconds,
-                end_behavior: EndBehavior::Off,
-            };
-            ("default".to_string(), "default".to_string(), vp, lp)
+            // `Alarm.new/1` defaults: a dawn on the strip.
+            ("default".to_string(), "default".to_string(), vp, LightProfile::default())
         }
     };
 
@@ -121,11 +111,7 @@ pub fn build_nap_payload(
         "strong_sound_id": strong_sound_id,
         "volume_profile": volume_profile,
         "light_profile": light_profile,
-        "snooze": {
-            "enabled": false,
-            "duration_seconds": 540,
-            "maximum": 3
-        }
+        "snooze": { "enabled": false }
     }))
 }
 
