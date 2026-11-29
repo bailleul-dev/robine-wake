@@ -471,10 +471,17 @@ pub fn sound_card_present(asound_cards: &str) -> bool {
 }
 
 /// `plughw:X` controls through `hw:X`; any other name is used as is.
+/// The control device of a playback device, as v1's `mixer_device/0`
+/// (`plughw:0` → `hw:0`). A control has no PCM device: the `DEV=` of the
+/// named form (`plughw:CARD=x,DEV=0`) is dropped, ALSA refuses it.
 pub fn mixer_device(device: &str) -> String {
-    match device.strip_prefix("plughw:") {
+    let card = match device.strip_prefix("plughw:") {
         Some(card) => format!("hw:{card}"),
         None => device.to_string(),
+    };
+    match card.split_once(",DEV=") {
+        Some((control, _)) if control.starts_with("hw:") => control.to_string(),
+        _ => card,
     }
 }
 
@@ -964,12 +971,12 @@ mod tests {
     #[test]
     fn builds_player_and_mixer_commands() {
         let config = test_config(Path::new("/bin"));
-        assert_eq!(config.mixer_device, "hw:CARD=sndrpihifiberry,DEV=0");
+        assert_eq!(config.mixer_device, "hw:CARD=sndrpihifiberry");
         assert_eq!(
             config.amixer_args(100),
             [
                 "-D",
-                "hw:CARD=sndrpihifiberry,DEV=0",
+                "hw:CARD=sndrpihifiberry",
                 "--",
                 "sset",
                 "Digital",
@@ -1088,10 +1095,10 @@ mod tests {
         assert_eq!(
             amixer,
             [
-                "amixer -D hw:CARD=sndrpihifiberry,DEV=0 -- sset Digital -27.3dB",
-                "amixer -D hw:CARD=sndrpihifiberry,DEV=0 -- sset Digital 0%",
+                "amixer -D hw:CARD=sndrpihifiberry -- sset Digital -27.3dB",
+                "amixer -D hw:CARD=sndrpihifiberry -- sset Digital 0%",
                 // Back to the music level for the receivers (v1 restore_music_level/1).
-                "amixer -D hw:CARD=sndrpihifiberry,DEV=0 -- sset Digital 0.0dB",
+                "amixer -D hw:CARD=sndrpihifiberry -- sset Digital 0.0dB",
             ]
         );
         let aplay: Vec<&str> = calls.lines().filter(|l| l.starts_with("aplay")).collect();
@@ -1131,5 +1138,13 @@ mod tests {
         stop.send(true).unwrap();
         task.await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_mixer_is_the_card_control_without_a_pcm_device() {
+        assert_eq!(mixer_device("plughw:0"), "hw:0");
+        assert_eq!(mixer_device("plughw:CARD=sndrpihifiberry,DEV=0"), "hw:CARD=sndrpihifiberry");
+        assert_eq!(mixer_device("hw:CARD=Amp2,DEV=0"), "hw:CARD=Amp2");
+        assert_eq!(mixer_device("default"), "default");
     }
 }
