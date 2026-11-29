@@ -13,11 +13,11 @@ Légende : ✅ conforme · 🟡 partiel (voir note) · ⏳ en cours · ❌ absen
 | `alarm.ex` | `robine-core/src/alarm.rs` | ✅ | `camera_enabled: false` : `dismiss_policy` forcé à `manual` |
 | `wake_session.ex` | `robine-core/src/session.rs` | ✅ | 90 min audibles, failed_safe, phase forte, test_mode, effets lumière |
 | `nap.ex` | `robine-core/src/nap.rs` | ✅ | |
-| `settings.ex` | `robine-api/src/device.rs` | ⏳ | historique, export, révisions |
-| `scheduler.ex` | `robine-api/src/device.rs` | ⏳ | rattrapage, sessions manquées, `status` |
-| `session_recovery.ex` | `robine-api/src/device.rs` | ⏳ | reprise de `audible_ms` et du snooze après reboot |
-| `remote_button.ex` | `robine-api/src/device.rs` | ⏳ | appairage, HMAC, compteurs |
-| `command_cache.ex` | `robine-api/src/command.rs` | ⏳ | taille du cache d'idempotence |
+| `settings.ex` | `robine-api/src/device.rs` | ✅ | 500 sessions, purge à 30 jours, tri, réglage smartphone |
+| `scheduler.ex` | `robine-api/src/device.rs` | ✅ | rattrapage, sessions `missed`, `scheduler_status` |
+| `session_recovery.ex` | `robine-api/src/device.rs` | 🟡 | reprise de `audible_ms` et du snooze ; attend une horloge fiable (la v1 n'attend pas) |
+| `remote_button.ex` | `robine-api/src/device.rs` | ✅ | `transport: lora` sur le Pi |
+| `command_cache.ex` | `robine-api/src/command.rs` | 🟡 | 256 entrées ; les lectures rejouées ne sont pas mises en cache |
 | `bluetooth/command.ex` (opérations) | `robine-api/src/command.rs` + `robine-daemon/src/pi.rs` | ✅ | même enveloppe, mêmes opérations dans le même ordre |
 
 ## Pi (crate `robine-daemon`)
@@ -28,10 +28,10 @@ Légende : ✅ conforme · 🟡 partiel (voir note) · ⏳ en cours · ❌ absen
 | `csrf.ex` | `http.rs` (`protect_csrf`) | ✅ | jeton par démarrage |
 | `mcp.ex`, `mcp/rate_limiter.ex` | `mcp.rs` | ✅ | 10 outils, validation des arguments, origine, 120 req/min |
 | `event_stream.ex` | `events.rs` + `http.rs` | ✅ | `ready`, rejeu de 64, keep-alive 15 s |
-| `event_log.ex` | `event_log.rs` | 🟡 | les événements de session attendent leur remontée par le device |
+| `event_log.ex` | `event_log.rs` | ✅ | |
 | `diagnostics.ex` | `http.rs` (`diagnostics`) | ✅ | |
-| `health.ex` | `health.rs` | 🟡 | `scheduler` attend `Device::scheduler_status` |
-| `update_policy.ex` | `health.rs` + `cli.rs can-update` | 🟡 | prochaines occurrences attendues du scheduler |
+| `health.ex` | `health.rs` | ✅ | |
+| `update_policy.ex` | `health.rs` + `cli.rs can-update` | ✅ | |
 | `clock_quality.ex`, `clock.ex` | `clock.rs` | ✅ | non fiable au boot, NTP ou confirmation, collant |
 | `auth.ex` | `auth.rs` | ✅ | statut et effacement (aucune route ne vérifie de mot de passe en v1) |
 | `persistence.ex` | `v1file.rs` | ✅ | même fichier `robine_wake.json` (schéma 1), écriture atomique 0600 |

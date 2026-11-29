@@ -15,6 +15,8 @@ pub struct Inputs {
     pub clock: Value,
     /// `Scheduler.status().next` values.
     pub next_occurrences: Vec<String>,
+    /// `Scheduler.status/0`.
+    pub scheduler: Value,
     pub audio: Value,
     pub interfaces: Vec<(String, [u8; 4])>,
     pub night_radio: Value,
@@ -164,7 +166,7 @@ pub fn snapshot(inputs: Inputs) -> Value {
         || !inputs.clock_trusted
         || !matches!(network["state"].as_str(), Some("available" | "healthy" | "silenced"))
         || audio["capabilities"]["state"] != "available";
-    let state = if storage_degraded {
+    let state = if storage_degraded || inputs.scheduler["state"] == "unhealthy" {
         "unhealthy"
     } else if degraded {
         "degraded"
@@ -185,10 +187,7 @@ pub fn snapshot(inputs: Inputs) -> Value {
         "network": network,
         "night_radio": inputs.night_radio,
         "updates": updates(&inputs),
-        "scheduler": {
-            "state": if inputs.clock_trusted { "healthy" } else { "degraded" },
-            "armed": inputs.clock_trusted,
-        },
+        "scheduler": inputs.scheduler,
         "audio": audio,
         "airplay": { "state": "unavailable", "reason": "not_started" },
         "bluetooth_audio": { "state": "unavailable", "reason": "not_started" },
@@ -211,6 +210,7 @@ mod tests {
             clock_trusted: true,
             clock: json!({}),
             next_occurrences: Vec::new(),
+            scheduler: json!({ "state": "healthy" }),
             audio: json!({}),
             interfaces: Vec::new(),
             night_radio: json!({}),

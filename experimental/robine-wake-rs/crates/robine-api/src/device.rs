@@ -21,7 +21,7 @@ use crate::dto::{self, iso8601};
 use crate::light::LightScene;
 use crate::{Context, LightProgram, Outcome, Platform, RemoteButtonTransport, SESSION_CHANGED, STATE_CHANGED};
 
-/// The guide light programs among a session's effects.
+/// The guide light programs and log events among a session's effects.
 fn light_effects(effects: &[robine_core::SessionEffect], out: &mut Outcome) {
     for effect in effects {
         match effect {
@@ -29,6 +29,9 @@ fn light_effects(effects: &[robine_core::SessionEffect], out: &mut Outcome) {
                 out.light.push(LightProgram::Dawn { duration_ms: *duration_ms })
             }
             robine_core::SessionEffect::LightOff => out.light.push(LightProgram::Off),
+            robine_core::SessionEffect::PublishEvent { event, data } => {
+                out.log.push((event.clone(), data.clone()))
+            }
             _ => {}
         }
     }

@@ -203,13 +203,19 @@ fn session_record(session: &Map<String, Value>) -> Option<Value> {
         "created_at": created_at,
         "state": state,
         "test_mode": test_mode,
-        "snooze_count": session.get("snooze_count").and_then(Value::as_i64).unwrap_or(0),
     });
-    if let Some(reason) = text("terminal_reason") {
-        record["terminal_reason"] = json!(reason);
+    // Missed occurrences carry no snooze count.
+    if let Some(count) = session.get("snooze_count").and_then(Value::as_i64) {
+        record["snooze_count"] = json!(count);
     }
-    if let Some(ended_at) = text("ended_at") {
-        record["ended_at"] = json!(ended_at);
+    // What SessionRecovery needs to resume a session after a reboot.
+    for key in ["terminal_reason", "ended_at", "started_at", "audio_phase", "snooze_until_utc", "audio_error"] {
+        if let Some(value) = text(key) {
+            record[key] = json!(value);
+        }
+    }
+    if let Some(audible) = session.get("audible_ms").and_then(Value::as_i64) {
+        record["audible_ms"] = json!(audible);
     }
     Some(record)
 }
@@ -371,5 +377,22 @@ mod tests {
         let path = directory.path().join("robine_wake.json");
         fs::write(&path, br#"{"schema_version": 2}"#).unwrap();
         assert!(V1File::new(&path).load(Utc::now()).is_err());
+    }
+
+    #[test]
+    fn a_running_v1_session_keeps_what_recovery_needs() {
+        let session = json!({
+            "id": "s", "alarm_id": "a", "created_at": "2026-11-29T06:40:00Z",
+            "scheduled_for": "2026-11-29T07:00:00Z", "state": "snoozed", "snooze_count": 1,
+            "started_at": "2026-11-29T06:40:01Z", "audible_ms": 120000, "audio_phase": "gentle",
+            "snooze_until_utc": "2026-11-29T07:09:00Z"
+        });
+        let record = session_record(session.as_object().unwrap()).unwrap();
+        assert_eq!(record["started_at"], "2026-11-29T06:40:01Z");
+        assert_eq!(record["audible_ms"], 120000);
+        assert_eq!(record["snooze_until_utc"], "2026-11-29T07:09:00Z");
+        assert_eq!(record["audio_phase"], "gentle");
+        let missed = json!({ "id": "m", "alarm_id": "a", "created_at": "2026-11-29T07:00:00Z", "state": "missed" });
+        assert!(session_record(missed.as_object().unwrap()).unwrap().get("snooze_count").is_none());
     }
 }

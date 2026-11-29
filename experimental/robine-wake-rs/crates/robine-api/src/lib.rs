@@ -146,6 +146,9 @@ impl LightProgram {
 pub struct Outcome {
     /// Guide light programs to start, in order.
     pub light: Vec<LightProgram>,
+    /// Operational events of the wake session (`EventLog.emit/2` codes,
+    /// `{session_id, alarm_id, correlation_id, payload}`), in order.
+    pub log: Vec<(alloc::string::String, serde_json::Value)>,
     /// The persistent snapshot changed and must be saved.
     pub persist: bool,
     /// Events to publish to the server-sent event stream, in order.
@@ -170,6 +173,7 @@ impl Outcome {
         self.persist |= other.persist;
         self.clock_confirmed |= other.clock_confirmed;
         self.light.extend(other.light);
+        self.log.extend(other.log);
         for event in other.events {
             self.publish(event);
         }

@@ -273,6 +273,9 @@ impl Host {
         for event in &outcome.events {
             self.events.publish(event, None);
         }
+        for (code, data) in &outcome.log {
+            self.event_log.session_event(code, data, ctx.now, ctx.monotonic_ms);
+        }
         self.follow_audio(inner);
         // WakeSession.start_dawn/2 and light_off/1.
         if let Some(light) = &self.light {
@@ -331,18 +334,24 @@ impl Host {
     }
 
     fn health_without_session(&self) -> Value {
+        let ctx = self.context();
         let inner = self.inner.lock();
-        let (storage_error, night_radio, active_session) = match &inner {
+        let (storage_error, night_radio, active_session, scheduler) = match &inner {
             Ok(inner) => {
                 let config = night_radio::config(inner.extra.settings.get("night_radio"));
                 (
                     inner.storage_error.clone(),
                     inner.night_radio.status(&config),
                     inner.device.active_session(),
+                    inner.device.scheduler_status(&ctx),
                 )
             }
-            Err(_) => (Some("poisoned".into()), Value::Null, Value::Null),
+            Err(_) => (Some("poisoned".into()), Value::Null, Value::Null, json!({ "state": "unhealthy" })),
         };
+        let next_occurrences = scheduler["next"]
+            .as_object()
+            .map(|next| next.values().map(|at| at.as_str().unwrap_or_default().to_string()).collect())
+            .unwrap_or_default();
         drop(inner);
         crate::health::snapshot(crate::health::Inputs {
             version: self.config.version,
@@ -350,7 +359,8 @@ impl Host {
             uptime_ms: self.monotonic_ms(),
             clock_trusted: self.clock_trusted(),
             clock: self.clock.status(),
-            next_occurrences: Vec::new(),
+            next_occurrences,
+            scheduler,
             audio: self.audio.output_status(),
             interfaces: interface_addresses(),
             night_radio,
