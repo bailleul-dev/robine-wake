@@ -18,6 +18,7 @@ pub struct Inputs {
     pub storage_error: Option<String>,
     pub active_session: Value,
     pub guide_light: Option<Value>,
+    pub metrics: Value,
 }
 
 /// `ClockQuality.status/0`.
@@ -151,7 +152,7 @@ pub fn snapshot(inputs: Inputs) -> Value {
         "now": Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
         "clock": clock,
         "uptime_ms": inputs.uptime_ms,
-        "metrics": {},
+        "metrics": inputs.metrics,
         "firmware": firmware(inputs.version, inputs.target),
         "network": network,
         "night_radio": inputs.night_radio,

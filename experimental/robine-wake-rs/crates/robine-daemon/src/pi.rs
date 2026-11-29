@@ -66,6 +66,7 @@ pub struct Pi<'a> {
     pub status: &'a Status,
     pub clock_trusted: bool,
     pub monotonic_ms: u64,
+    pub event_log: &'a crate::event_log::EventLog,
 }
 
 impl Pi<'_> {
@@ -281,5 +282,8 @@ impl Extension for Pi<'_> {
         // back to its defaults.
         self.extra.settings.clear();
         out.persist = true;
+        if let Err(error) = self.event_log.clear(chrono::Utc::now()) {
+            eprintln!("event log: cannot clear: {error}");
+        }
     }
 }

@@ -81,29 +81,35 @@ impl V1File {
         let data = from_snapshot(&snapshot, extra, now);
         let bytes = serde_json::to_vec_pretty(&data).expect("JSON serializes");
 
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temporary = self.path.with_extension("json.tmp");
-        {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&temporary, &self.path)?;
-        if let Some(parent) = self.path.parent() {
-            if let Ok(directory) = fs::File::open(parent) {
-                let _ = directory.sync_all();
-            }
-        }
-        Ok(())
+        write_atomically(&self.path, &bytes)
     }
+}
+
+/// `Persistence.save/2`: temporary file, fsync, mode 0600, rename, then
+/// the directory.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&temporary, path)?;
+    if let Some(parent) = path.parent() {
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn iso(at: DateTime<Utc>) -> String {

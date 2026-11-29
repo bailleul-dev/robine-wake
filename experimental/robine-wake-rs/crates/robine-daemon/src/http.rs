@@ -495,8 +495,8 @@ async fn diagnostics(State(app): State<Shared>) -> Response {
     let files = json!({
         "configuration.json": configuration(&app),
         "health.json": app.host.health(),
-        "metrics.json": {},
-        "recent_events.json": [],
+        "metrics.json": app.host.event_log().metrics(),
+        "recent_events.json": app.host.event_log().recent(100, Utc::now()),
         "recent_sessions.json": sessions,
     });
     let mut manifest: Vec<Value> = files

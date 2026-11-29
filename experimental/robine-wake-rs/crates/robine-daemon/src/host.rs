@@ -23,6 +23,7 @@ use crate::guide_light::GuideLight;
 use crate::night_radio::{self, NightRadio, Rfkill};
 use crate::pi::{self, Pi};
 use crate::sounds::Sounds;
+use crate::event_log::{Attrs, EventLog};
 use crate::v1file::{Extra, V1File};
 
 /// `Scheduler` and `WakeSession` tick period.
@@ -42,8 +43,9 @@ struct Inner {
     device: Device,
     extra: Extra,
     night_radio: NightRadio,
-    /// Session id and state last seen, to follow transitions for the light.
     storage_error: Option<String>,
+    /// The guide light was failing at the last tick (logged once per outage).
+    light_failing: bool,
 }
 
 pub struct Host {
@@ -57,6 +59,7 @@ pub struct Host {
     light: Option<Arc<GuideLight>>,
     audio_target: watch::Sender<AudioTarget>,
     started: Instant,
+    event_log: EventLog,
 }
 
 pub fn platform(config: &HostConfig) -> Platform {
@@ -104,7 +107,9 @@ impl Host {
                 extra,
                 night_radio: NightRadio::new(Rfkill::from_env()),
                 storage_error,
+                light_failing: false,
             }),
+            event_log: EventLog::new(config.data.with_file_name("robine_wake_critical_events.json"), Utc::now()),
             file,
             config,
             clock,
@@ -163,6 +168,7 @@ impl Host {
             status: &status,
             clock_trusted: ctx.clock_trusted,
             monotonic_ms: ctx.monotonic_ms,
+            event_log: &self.event_log,
         };
         let (response, outcome) = device.handle_with(request, &ctx, &mut ext);
         self.apply(&mut inner, outcome, &ctx);
@@ -194,7 +200,33 @@ impl Host {
         {
             outcome.events.push(robine_api::STATE_CHANGED);
         }
+        self.follow_light_link(&mut inner, &ctx);
         self.apply(&mut inner, outcome, &ctx);
+    }
+
+    /// `GuideLight.failed/3`: one `guide_light_failed` per outage.
+    fn follow_light_link(&self, inner: &mut Inner, ctx: &Context) {
+        let Some(light) = &self.light else { return };
+        let status = light.status();
+        let failing = !status["last_error"].is_null();
+        if failing && !inner.light_failing {
+            self.event_log.emit(
+                "guide_light_failed",
+                Attrs {
+                    source: Some("guide_light"),
+                    severity: Some("warning"),
+                    payload: json!({ "reason": status["last_error"] }),
+                    ..Attrs::default()
+                },
+                ctx.now,
+                ctx.monotonic_ms,
+            );
+        }
+        inner.light_failing = failing;
+    }
+
+    pub fn event_log(&self) -> &EventLog {
+        &self.event_log
     }
 
     /// The clock became trusted or jumped (NTP, `clock.confirm`).
@@ -310,6 +342,7 @@ impl Host {
             storage_error,
             active_session,
             guide_light: self.light.as_ref().map(|light| light.status()),
+            metrics: self.event_log.metrics(),
         })
     }
 

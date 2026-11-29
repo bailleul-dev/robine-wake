@@ -150,8 +150,8 @@ backup-v1:
 	 ls -la "$$dir"; echo "Backup in $$dir"
 
 # The latest backup-v1 (or BACKUP=dir) on a running Rust image: alarms, naps,
-# buttons and settings in robine_wake.json, the imported sounds in /data/sounds,
-# the other v1 files kept aside in /data/robine-wake/v1. The daemon feeds the
+# buttons and settings in robine_wake.json, the critical events, the imported
+# sounds in /data/sounds, the other v1 files kept aside in /data/robine-wake/v1. The daemon feeds the
 # hardware watchdog: it is stopped only while the JSON file is swapped.
 restore-v1:
 	@dir=$${BACKUP:-$$(ls -1d $(BACKUP_ROOT)/*/ 2>/dev/null | tail -1)}; dir=$${dir%/}; \
@@ -165,6 +165,8 @@ restore-v1:
 	       cp -a /data/robine-wake/v1/sounds/. /data/sounds/; fi; \
 	     sv stop robine-wake; \
 	     cp /data/robine-wake/v1/robine_wake.json /data/robine-wake/robine_wake.json; \
+	     if [ -f /data/robine-wake/v1/robine_wake_critical_events.json ]; then \
+	       cp /data/robine-wake/v1/robine_wake_critical_events.json /data/robine-wake/; fi; \
 	     sv start robine-wake; sleep 2; sv status robine-wake'
 
 test:

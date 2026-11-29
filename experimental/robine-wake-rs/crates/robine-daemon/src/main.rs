@@ -6,6 +6,7 @@
 mod audio;
 mod cli;
 mod clock;
+mod event_log;
 mod events;
 mod guide_light;
 mod health;
