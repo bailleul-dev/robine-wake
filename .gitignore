@@ -1,9 +1,26 @@
-/_build/
-/deps/
-/doc/
-/cover/
-/.elixir_ls/
+# Rust workspace and Buildroot (make image)
+/.cache/
+/output/
+/target/
+/crates/*/data/
+/firmware/esp32/target/
+/firmware/esp32/wifi.ini
+
+# Legacy Elixir/Nerves (legacy/elixir)
+/legacy/elixir/_build/
+/legacy/elixir/deps/
+/legacy/elixir/doc/
+/legacy/elixir/cover/
+/legacy/elixir/.elixir_ls/
+/legacy/elixir/data/
+/legacy/elixir/tmp/
+/legacy/elixir/rootfs_overlay/usr/bin/robine-airplayd
+/legacy/elixir/nerves_system_rpi3/.nerves/
+/legacy/elixir/nerves_system_rpi3/build.log
+/legacy/elixir/nerves_system_rpi0/.nerves/
+/legacy/elixir/nerves_system_rpi0/build.log
 erl_crash.dump
+
 *.fw
 *.img
 .DS_Store
@@ -12,18 +29,10 @@ erl_crash.dump
 .env
 .env.*
 !.env.dist
-/data/
-# Built by `make airplayd`.
-/rootfs_overlay/usr/bin/robine-airplayd
-/tmp/
 /hardware/remote_button/.pio/
 /hardware/remote_button/include/local_config.h
-/nerves_system_rpi3/.nerves/
-/nerves_system_rpi3/build.log
-/nerves_system_rpi0/.nerves/
 /website/node_modules/
 /website/dist/
-/nerves_system_rpi0/build.log
 
 .derived/
 

@@ -1,6 +1,6 @@
 # Spécifications Robine Wake 2
 
-Robine Wake 2 est la réécriture en Rust de [Robine Wake](../../../robine-wake)
+Robine Wake 2 est la réécriture en Rust de [Robine Wake v1](../../../legacy/elixir/README.md)
 (Elixir / Nerves), sur un système Buildroot maison minimal. La première cible
 reste le Raspberry Pi 3 B+ avec HiFiBerry Amp2 ; l'objectif est de pouvoir
 descendre ensuite sur du matériel plus léger.

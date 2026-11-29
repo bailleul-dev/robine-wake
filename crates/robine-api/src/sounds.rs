@@ -12,7 +12,7 @@ pub struct Sound {
     pub source: &'static str,
 }
 
-/// Sounds bundled with the firmware (`priv/sounds/manifest.json`).
+/// Sounds bundled with the firmware (`assets/sounds/manifest.json`).
 pub const BUNDLED: &[Sound] = &[
     Sound {
         id: "jazz_for_breakfast",

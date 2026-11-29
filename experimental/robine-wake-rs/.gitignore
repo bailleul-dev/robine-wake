@@ -1,5 +1,0 @@
-/.cache/
-/output/
-/target/
-/crates/*/data/
-.env

@@ -1,4 +1,4 @@
-//! Sound library: bundled sounds (`priv/sounds`) and imported custom WAV sounds (`/data/sounds`).
+//! Sound library: bundled sounds (`assets/sounds`) and imported custom WAV sounds (`/data/sounds`).
 //!
 //! Port of `RobineWake.SoundLibrary` (AUD-001, DAT-001).
 //! Validates PCM WAV format (16-bit, 44.1 kHz / 48 kHz, mono or stereo, <= 5 MB),

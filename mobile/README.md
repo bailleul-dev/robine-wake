@@ -30,7 +30,7 @@ make expo-iphone
   contrôle la configuration Expo.
 - `expo-build` produit localement le bundle iOS de production dans
   `mobile/dist/ios`.
-- `expo-web` produit l’application web universelle dans `priv/web`. Le
+- `expo-web` produit l’application web universelle dans `assets/web`. Le
   firmware la sert comme interface par défaut sur `/` et elle utilise
   automatiquement l’API HTTP du réveil sur la même origine. L’ancienne
   interface intégrée reste accessible sur `/legacy`.

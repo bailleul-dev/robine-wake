@@ -8,7 +8,7 @@ Implémenté et testé — 2026-10-17. Moteur audio direct, courbe de gain, arbi
 
 `30/001-audio-output` (fait foi pour la courbe de gain et les plafonds),
 `lib/robine_wake/audio.ex`, `audio/driver/alsa.ex`, `sound_library.ex`,
-`priv/sounds/` et son manifeste.
+`assets/sounds/` et son manifeste.
 
 ## Objectif
 
@@ -64,7 +64,7 @@ Priorité stricte : **alarme > respiration > musique (AirPlay, Bluetooth)**.
 ## Bibliothèque de sons
 
 - Sons MP3 embarqués avec manifeste (id, titre, attribution, durée, intensité,
-  taille, version, SHA-256), repris de `priv/sounds`.
+  taille, version, SHA-256), repris de `assets/sounds`.
 - Import utilisateur : WAV PCM 16 bits, 44,1/48 kHz, mono ou stéréo, ≤ 5 Mo,
   copié atomiquement après validation dans `/data/sounds`.
 - Le son généré `default` reste toujours disponible hors ligne.

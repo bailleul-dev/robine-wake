@@ -8,7 +8,7 @@ de l'app mobile et du bouton déporté, sur le port 4000 comme le Raspberry Pi :
 - arrêt par le bouton déporté (`remote_button.*`, HMAC-SHA256 et compteur
   anti-rejeu) ; le téléphone n'arrête qu'une alarme de test ;
 - flux temps réel `GET /api/v1/events` ;
-- app web embarquée (`priv/web`, gzip) sur `http://<ip>:4000/`.
+- app web embarquée (`assets/web`, gzip) sur `http://<ip>:4000/`.
 
 Le protocole vient de [`robine-api`](../../crates/robine-api), testé sur PC
 (`cargo test -p robine-api` à la racine du workspace).
@@ -20,7 +20,7 @@ Sans ampli pour l'instant, le GPIO 25 (la LED blanche de la Heltec V1,
 
 Une Adafruit Flora RGB Smart NeoPixel sert de guide lumineux pour la
 respiration 4/6. Le Raspberry Pi, maître de l'audio, garde l'horloge de la
-séance ([30-003](../../../../docs/specs/30/003-guided-breathing/spec.md)) et
+séance ([30-003](../../docs/specs/30/003-guided-breathing/spec.md)) et
 pilote la LED par une commande bas niveau, une par phase, comme les
 transitions natives Hue. Elle passe par la liaison série avec le Pi (voir
 plus bas) ou par HTTP, avec la même enveloppe API-002 :
@@ -77,7 +77,7 @@ Durées de 1 ms à 2 h ; erreurs `invalid_program`, `invalid_duration`,
 La même sortie (GPIO 13) pilote un ruban WS2812B de 60 LED : une
 transition `light.set` met tout le ruban de la même couleur.
 `guide_light::start_dawn(duree_ms)` lance une aube artificielle
-([00-002](../../../../docs/specs/00/002-gentle-awakening-mechanisms/spec.md)),
+([00-002](../../docs/specs/00/002-gentle-awakening-mechanisms/spec.md)),
 calculée LED par LED par `robine_api::Dawn` : une LED orange faible au
 centre (≈ 1800 K) qui s'étend en dégradé, monte et se refroidit, puis tout
 le ruban en blanc de jour uniforme (≈ 5500 K), plafonné à 60 % pour une
@@ -96,7 +96,7 @@ l'aube à l'envers et rougit, les bords s'éteignant en premier, jusqu'à une
 LED rouge faible au centre qui s'éteint. Jamais plus froid que 2200 K.
 
 `guide_light::start_breathing(Cadence::parse("0-4-0-6"), duree_ms)` lance une
-respiration guidée ([30-003](../../../../docs/specs/30/003-guided-breathing/spec.md)),
+respiration guidée ([30-003](../../docs/specs/30/003-guided-breathing/spec.md)),
 calculée par `robine_api::Breathing`. La cadence s'écrit `pause poumons
 vides-inspiration-pause poumons pleins-expiration`, en secondes (`0-4-0-6` :
 cohérence cardiaque). Poumons vides, seule la LED du centre luit en rouge

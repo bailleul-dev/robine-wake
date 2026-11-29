@@ -13,7 +13,7 @@ cannot stop a newer session.
 
 ## Formats and sound library
 
-The firmware ships a curated MP3 library under `priv/sounds`; each entry has a
+The firmware ships a curated MP3 library under `assets/sounds`; each entry has a
 stable identifier, title, artist attribution, duration, intensity, byte size,
 version, and SHA-256 digest in a manifest. Target playback uses `mpg123` with
 the configured ALSA device.

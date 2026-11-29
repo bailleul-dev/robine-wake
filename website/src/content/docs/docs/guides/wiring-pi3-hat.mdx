@@ -215,7 +215,7 @@ Then, in this order:
 
 1. **Without the ESP32 devkit**, stack the HAT on the Amp2 and power the Pi. It must boot as before.
 2. Power off, plug the **ESP32 devkit**, power on, flash it through its USB port (left edge) with `cargo run --release --bin pi_light`
-   from `experimental/robine-wake-rs/firmware/esp32`. The build needs a `wifi.ini` file even though `pi_light` does not use Wi-Fi.
+   from `firmware/esp32`. The build needs a `wifi.ini` file even though `pi_light` does not use Wi-Fi.
 3. Connect the **strip and its supply**, then send a `light.program` from the web app.
 4. Power off. Fit the **antenna on the LoRa module**, then join the module to J5 with the cable. Power on: in the web interface the
    *remote button* panel must read *Récepteur à 868.1 MHz*. A *Récepteur indisponible* message means the module does not answer on SPI:

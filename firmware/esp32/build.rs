@@ -48,7 +48,7 @@ fn embed_wifi_credentials() {
     println!("cargo:rustc-env=WIFI_PASSWORD={password}");
 }
 
-/// Gzips the mobile web build (`priv/web`, `make expo-web`) into the
+/// Gzips the mobile web build (`assets/web`, `make expo-web`) into the
 /// firmware and generates the `ASSETS` table served by `web.rs`.
 ///
 /// `ROBINE_WEB_DIR` overrides the source directory. Without it the firmware
@@ -61,7 +61,7 @@ fn embed_web_assets() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = std::env::var_os("ROBINE_WEB_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("../../../../priv/web"));
+        .unwrap_or_else(|| manifest.join("../../assets/web"));
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
     fn walk(dir: &Path, files: &mut Vec<PathBuf>) {

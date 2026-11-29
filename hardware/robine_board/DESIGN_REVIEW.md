@@ -158,5 +158,5 @@ puissance hors carte (≈ 5–8 €) sont en plus.
 
 Le poste dominant de la v1.0 est le bloc Ethernet + PoE (~25 €). Le surcoût
 FairPlay/AirPlay est nul côté matériel ; la décision MFi (voir
-`experimental/robine-wake-rs/crates/robine-airplay/NOTICE.md`) changerait la
+`crates/robine-airplay/NOTICE.md`) changerait la
 carte (puce d'authentification Apple) et le coût.

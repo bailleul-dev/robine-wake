@@ -3,7 +3,7 @@
 ## Statut
 
 Brouillon — 2026-10-17. Partiellement porté par le prototype
-`experimental/robine-wake-rs/src/http.rs` (`/health`, `/api/state`,
+`src/http.rs` (`/health`, `/api/state`,
 `/api/alarms`, `/api/alarms/preview`, `/api/sounds`, `/api/v1/events`, bundle
 web statique).
 
@@ -13,7 +13,7 @@ web statique).
 
 ## Objectif
 
-Servir l'interface web Expo existante (`priv/web`) et l'API JSON dont dépendent
+Servir l'interface web Expo existante (`assets/web`) et l'API JSON dont dépendent
 le web, l'app mobile et le bouton, avec un contrat identique à la v1.
 
 ## Serveur

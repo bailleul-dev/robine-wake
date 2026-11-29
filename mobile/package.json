@@ -29,7 +29,7 @@
     "build": "gleam build --warnings-as-errors",
     "start": "npm run build && expo start --dev-client",
     "web": "npm run build && expo start --web",
-    "web:export": "npm run build && expo export --platform web --output-dir ../priv/web && bash ./scripts/cache-bust-favicon.sh",
+    "web:export": "npm run build && expo export --platform web --output-dir ../assets/web && bash ./scripts/cache-bust-favicon.sh",
     "ios": "npm run build && expo run:ios",
     "android": "npm run build && expo run:android",
     "prebuild": "expo prebuild",

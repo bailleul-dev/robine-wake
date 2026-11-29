@@ -21,7 +21,7 @@ are out of scope.
 
 ## Runtime architecture
 
-`robine-airplayd` (`experimental/robine-wake-rs/crates/robine-airplayd`) is a
+`robine-airplayd` (`crates/robine-airplayd`) is a
 1.4 MB static binary on the project's own AirPlay 2 core, the one the ESP32
 runs. `make airplayd` (a prerequisite of `make firmware`) builds it into
 `rootfs_overlay/usr/bin`. It replaced Shairport Sync, NQPTP and Avahi on

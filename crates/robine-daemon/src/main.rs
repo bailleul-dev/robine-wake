@@ -1,7 +1,4 @@
-//! Robine Wake 2 device daemon.
-//!
-//! Phase 1: the alarm API prototype ported from the v1 repository
-//! (`experimental/robine-wake-rs`). See `doc/specs`.
+//! Robine Wake device daemon. See `docs/specs/v2`.
 
 mod air_play;
 mod ambience;
@@ -96,8 +93,8 @@ fn music_receivers() -> Vec<Arc<dyn audio::MusicReceiver>> {
 #[tokio::main]
 async fn run_daemon(port: u16) {
     let data = setting("ROBINE_RS_DATA", "data/robine_wake_rs.json");
-    let web_dir = setting("ROBINE_RS_WEB", "../../../../priv/web");
-    let sounds_dir = setting("ROBINE_RS_SOUNDS", "../../../../priv/sounds");
+    let web_dir = setting("ROBINE_RS_WEB", "../../assets/web");
+    let sounds_dir = setting("ROBINE_RS_SOUNDS", "../../assets/sounds");
     let custom_sounds_dir = setting("ROBINE_RS_CUSTOM_SOUNDS", "/data/sounds");
 
     let sounds = Arc::new(Sounds::with_custom(&sounds_dir, &custom_sounds_dir));
