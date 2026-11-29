@@ -21,6 +21,8 @@ fn paired_secret_and_counter_7_match_the_specification_signature() {
         audio_available: false,
         light: None,
         light_pixels: 0,
+        remote_button_transport: robine_api::RemoteButtonTransport::Wifi,
+        limits: robine_api::Limits::ESP32,
     });
     let ctx = Context {
         now: Utc.with_ymd_and_hms(2026, 10, 19, 6, 0, 0).unwrap(),

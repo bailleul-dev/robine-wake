@@ -296,6 +296,8 @@ mod tests {
             audio_available: true,
             light: None,
             light_pixels: 0,
+            remote_button_transport: robine_api::RemoteButtonTransport::Lora { frequency_hz: 868_100_000 },
+            limits: robine_api::Limits::PI,
         }
     }
 

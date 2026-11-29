@@ -18,6 +18,8 @@ fn platform(light: Option<&'static str>) -> Platform {
         audio_available: false,
         light,
         light_pixels: 3,
+        remote_button_transport: robine_api::RemoteButtonTransport::Wifi,
+        limits: robine_api::Limits::ESP32,
     }
 }
 

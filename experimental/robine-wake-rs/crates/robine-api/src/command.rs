@@ -12,8 +12,6 @@ use crate::dto::{self, iso8601};
 use crate::{Context, Device, Outcome};
 
 const VERSION: u64 = 1;
-/// Idempotency entries kept; fewer than the 256 of the Pi to fit in RAM.
-const CACHE_ENTRIES: usize = 32;
 
 /// Operations supported by this build, in the order of the Elixir list.
 const OPERATIONS: &[&str] = &[
@@ -44,8 +42,27 @@ const OPERATIONS: &[&str] = &[
 /// Operations of a device with a light wired to it.
 const LIGHT_OPERATIONS: &[&str] = &["light.set", "light.program", "light.get"];
 
+/// Operations whose dispatch clause accepts any body (`dispatch/2` matches
+/// `_body`): a body that is not an object is ignored, where the others answer
+/// `invalid_body`.
+const ANY_BODY: &[&str] = &[
+    "capabilities.get",
+    "state.get",
+    "nap.cancel",
+    "session.get",
+    "session.snooze",
+    "session.dismiss",
+    "clock.confirm",
+    "history.erase",
+    "breathing.stop",
+    "light.get",
+    "remote_button.status",
+];
+
 /// Read-only operations: replays are answered by executing them again, so
-/// only their fingerprint is kept.
+/// only their fingerprint is kept. `CommandCache` keeps every response; not
+/// keeping the large read-only ones (`state.get`) saves the ESP32's RAM, and
+/// a replayed read answers the current state instead of the first one.
 const READ_ONLY: &[&str] = &[
     "capabilities.get",
     "state.get",
@@ -72,11 +89,11 @@ impl CommandCache {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
-    fn put(&mut self, entry: CacheEntry) {
-        if self.entries.len() >= CACHE_ENTRIES {
+    fn put(&mut self, entry: CacheEntry, capacity: usize) {
+        self.entries.push_back(entry);
+        while self.entries.len() > capacity.max(1) {
             self.entries.pop_front();
         }
-        self.entries.push_back(entry);
     }
 }
 
@@ -158,19 +175,23 @@ impl Device {
         out: &mut Outcome,
     ) -> Vec<u8> {
         let id = envelope.get("id").cloned().unwrap_or(Value::Null);
+        let version = envelope.get("v");
         let operation = envelope.get("op").and_then(Value::as_str);
-        match (envelope.get("v"), operation) {
-            (Some(version), Some(operation)) if version.as_u64() == Some(VERSION) => {
-                match id.as_str() {
-                    Some(request_id) => self.execute_cached(request_id, operation, envelope, ctx, ext, out),
-                    None => self.execute(operation, envelope, ctx, ext, out),
-                }
-            }
-            (Some(version), _) if version.as_u64() != Some(VERSION) => {
-                serialize(&dto::failure(&id, "unsupported_version", None))
-            }
-            _ => serialize(&dto::failure(&id, "invalid_envelope", None)),
+        if let (Some(operation), true) = (operation, version.and_then(Value::as_u64) == Some(VERSION)) {
+            return match id.as_str() {
+                Some(request_id) => self.execute_cached(request_id, operation, envelope, ctx, ext, out),
+                None => self.execute(operation, envelope, ctx, ext, out),
+            };
         }
+        // `version != @version` compares numbers: 1.0 is not unsupported.
+        if version.is_some_and(|version| version.as_f64() != Some(VERSION as f64)) {
+            return serialize(&dto::failure(&id, "unsupported_version", None));
+        }
+        // Kept during the prototype transition (`migrate_legacy/1`).
+        if envelope.contains_key("action") {
+            return self.handle_envelope(&migrate_legacy(envelope), ctx, ext, out);
+        }
+        serialize(&dto::failure(&id, "invalid_envelope", None))
     }
 
     fn execute_cached(
@@ -195,11 +216,15 @@ impl Device {
 
         let response = self.execute(operation, envelope, ctx, ext, out);
         let stored = (!READ_ONLY.contains(&operation)).then(|| response.clone());
-        self.cache.put(CacheEntry {
-            id: request_id.into(),
-            fingerprint,
-            response: stored,
-        });
+        let capacity = self.platform.limits.command_cache_entries;
+        self.cache.put(
+            CacheEntry {
+                id: request_id.into(),
+                fingerprint,
+                response: stored,
+            },
+            capacity,
+        );
         response
     }
 
@@ -213,10 +238,18 @@ impl Device {
     ) -> Vec<u8> {
         let id = envelope.get("id").cloned().unwrap_or(Value::Null);
         let empty = Map::new();
+        // `Map.get(request, "body", %{})`: `null` is a body, not an object.
         let body = match envelope.get("body") {
-            None | Some(Value::Null) => &empty,
+            None => &empty,
             Some(Value::Object(body)) => body,
-            Some(_) => return serialize(&dto::failure(&id, "invalid_body", None)),
+            Some(_) if ANY_BODY.contains(&operation) => &empty,
+            Some(_) => {
+                let known = OPERATIONS.contains(&operation)
+                    || LIGHT_OPERATIONS.contains(&operation)
+                    || ext.operations(self.operations()).contains(&operation);
+                let code = if known { "invalid_body" } else { "unsupported_operation" };
+                return serialize(&dto::failure(&id, code, None));
+            }
         };
 
         let mut local = Outcome::default();
@@ -322,16 +355,31 @@ impl Device {
 
             "session.get" => Ok(json!({ "active_session": self.active_session() })),
             "session.snooze" => self.snooze(ctx, out),
-            "session.dismiss" => self.dismiss(DismissOrigin::Smartphone, ctx, out),
+            "session.dismiss" => {
+                let mut session = self.dismiss(DismissOrigin::Smartphone, ctx, out)?;
+                // `session_dto/1` defaults `test_mode` to false.
+                if let Value::Object(session) = &mut session {
+                    session.entry("test_mode").or_insert(Value::Bool(false));
+                }
+                Ok(session)
+            }
 
             "settings.smartphone_dismiss.set" => match body.get("enabled") {
                 Some(Value::Bool(enabled)) => self.set_smartphone_dismiss(*enabled, out),
                 _ => Err(Error::Code("invalid_body")),
             },
+            // `ClockQuality.confirm/0` and its public status.
             "clock.confirm" => {
                 out.clock_confirmed = true;
                 out.publish(crate::STATE_CHANGED);
-                Ok(json!({ "trusted": true, "source": "manual", "now": iso8601(&ctx.now) }))
+                Ok(json!({
+                    "state": "healthy",
+                    "quality": "trusted",
+                    "trusted": true,
+                    "source": "user_confirmed",
+                    "confirmed_at": iso8601(&ctx.now),
+                    "reason": null,
+                }))
             }
             "history.erase" => {
                 self.erase_history(out);
@@ -357,7 +405,7 @@ impl Device {
 
             "device.factory_reset" => match text("confirmation") {
                 Some("RESET") => {
-                    self.factory_reset(out);
+                    self.factory_reset(ctx, out);
                     ext.factory_reset(out);
                     Ok(json!({ "factory_reset": true }))
                 }
@@ -409,8 +457,6 @@ impl Device {
             "recent_sessions": self.recent_sessions(8),
             "active_session": self.active_session(),
             "smartphone_dismiss": self.smartphone_dismiss(),
-            "hue": null,
-            "hue_targets": [],
             "remote_button": self.remote_button_status(ctx),
             "transport": {
                 "preferred": "http",
@@ -419,6 +465,39 @@ impl Device {
             },
         })
     }
+}
+
+/// `migrate_legacy/1`: the `action` envelope of the prototype.
+fn migrate_legacy(legacy: &Map<String, Value>) -> Map<String, Value> {
+    let action = legacy.get("action").cloned().unwrap_or(Value::Null);
+    let field = |key: &str| legacy.get(key).cloned().unwrap_or(Value::Null);
+    let operation = match action.as_str() {
+        Some("get_state") => json!("state.get"),
+        Some("create_alarm") => json!("alarm.create"),
+        Some("update_alarm") => json!("alarm.update"),
+        Some("delete_alarm") => json!("alarm.delete"),
+        _ => action.clone(),
+    };
+    let body = match action.as_str() {
+        Some("create_alarm") => legacy.get("payload").cloned().unwrap_or_else(|| json!({})),
+        Some("update_alarm") => json!({ "alarm_id": field("alarm_id"), "alarm": field("payload") }),
+        Some("delete_alarm") => {
+            let mut body = Map::new();
+            for key in ["alarm_id", "revision"] {
+                if let Some(value) = legacy.get(key) {
+                    body.insert(key.into(), value.clone());
+                }
+            }
+            Value::Object(body)
+        }
+        _ => json!({}),
+    };
+    let mut migrated = Map::new();
+    migrated.insert("v".into(), json!(VERSION));
+    migrated.insert("id".into(), field("id"));
+    migrated.insert("op".into(), operation);
+    migrated.insert("body".into(), body);
+    migrated
 }
 
 fn serialize(value: &Value) -> Vec<u8> {

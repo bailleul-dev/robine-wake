@@ -33,6 +33,8 @@ static PLATFORM: Platform = Platform {
     audio_available: false,
     light: Some("WS2812B strip"),
     light_pixels: guide_light::PIXELS,
+    remote_button_transport: robine_api::RemoteButtonTransport::Wifi,
+    limits: robine_api::Limits::ESP32,
 };
 
 /// Pseudo-random without the radio: only command ids depend on it.

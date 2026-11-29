@@ -16,6 +16,8 @@ fn platform() -> Platform {
         audio_available: false,
         light: None,
         light_pixels: 0,
+        remote_button_transport: robine_api::RemoteButtonTransport::Wifi,
+        limits: robine_api::Limits::ESP32,
     }
 }
 
@@ -92,8 +94,6 @@ fn state_get_has_the_shape_the_app_reads() {
         "recent_sessions",
         "active_session",
         "smartphone_dismiss",
-        "hue",
-        "hue_targets",
         "remote_button",
         "transport",
     ] {
@@ -107,6 +107,8 @@ fn state_get_has_the_shape_the_app_reads() {
     assert_eq!(state["smartphone_dismiss"], json!({ "enabled": false, "locked": true }));
     assert_eq!(state["sounds"].as_array().unwrap().len(), sounds::BUNDLED.len());
     assert!(state["active_session"].is_null());
+    // Hue is gone from the Elixir state payload.
+    assert!(state.get("hue").is_none() && state.get("hue_targets").is_none());
 }
 
 #[test]
@@ -284,7 +286,7 @@ fn test_alarms_can_be_stopped_from_the_phone() {
     let idle = ok(command(&mut device, now, "session.dismiss", json!({})));
     assert_eq!(idle["state"], "dismissed");
     let idle = ok(command(&mut device, now, "session.dismiss", json!({})));
-    assert_eq!(idle, json!({ "state": "idle", "terminal_reason": "already_inactive" }));
+    assert_eq!(idle, json!({ "state": "idle", "terminal_reason": "already_inactive", "test_mode": false }));
 }
 
 #[test]
@@ -364,8 +366,11 @@ fn snapshot_survives_a_restart_and_resumes_a_ringing_alarm() {
     assert!(outcome.events.contains(&SESSION_CHANGED));
     assert!(restored.audio().is_some(), "the alarm rings again after a restart");
 
+    // `SessionRecovery` resumes the same session, without a duplicate.
     let state = ok(command(&mut restored, after, "state.get", json!({})));
-    assert_eq!(state["recent_sessions"][1]["state"], "interrupted");
+    assert_eq!(state["recent_sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(state["recent_sessions"][0]["state"], "ringing");
+    assert_eq!(state["recent_sessions"][0]["id"], state["active_session"]["id"]);
     assert_eq!(state["alarms"].as_array().unwrap().len(), 1);
 }
 

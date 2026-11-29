@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 use crate::command::CommandCache;
 use crate::dto::{self, iso8601};
 use crate::light::LightScene;
-use crate::{Context, LightProgram, Outcome, Platform, SESSION_CHANGED, STATE_CHANGED};
+use crate::{Context, LightProgram, Outcome, Platform, RemoteButtonTransport, SESSION_CHANGED, STATE_CHANGED};
 
 /// The guide light programs among a session's effects.
 fn light_effects(effects: &[robine_core::SessionEffect], out: &mut Outcome) {
@@ -34,11 +34,16 @@ fn light_effects(effects: &[robine_core::SessionEffect], out: &mut Outcome) {
     }
 }
 
-/// Wake sessions kept in the persistent history.
-const MAX_HISTORY: usize = 20;
-/// Alarms the persistent snapshot is sized for.
-const MAX_ALARMS: usize = 24;
 const SNAPSHOT_VERSION: u32 = 1;
+/// `session_retention_days`: older sessions are purged once a day.
+const SESSION_RETENTION_DAYS: i64 = 30;
+const PURGE_INTERVAL_MS: u64 = 24 * 60 * 60 * 1_000;
+/// `SessionRecovery`: the states of a session that was still running.
+const ACTIVE_STATES: &[&str] = &["starting", "ringing", "exit_candidate", "snoozed", "failed_safe"];
+/// `SessionRecovery` looks at `Settings.recent_sessions(20)`.
+const RECOVERY_WINDOW: usize = 20;
+/// `Scheduler`: `Enum.take(errors, 20)`.
+const MAX_SCHEDULER_ERRORS: usize = 20;
 
 const MAC_DOMAIN: &str = "rw-remote-v1";
 const MAX_COUNTER: u64 = 9_007_199_254_740_991;
@@ -92,6 +97,8 @@ pub struct AudioOutput<'a> {
 #[derive(Debug)]
 pub struct SnapshotError;
 
+/// A session of the history, with the keys `WakeSession` persists
+/// (`session_record/1`, `persist_state/1`, `complete/2`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SessionRecord {
     id: String,
@@ -101,12 +108,40 @@ struct SessionRecord {
     state: String,
     #[serde(default)]
     test_mode: bool,
-    #[serde(default)]
-    snooze_count: i64,
+    /// Absent from missed occurrences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snooze_count: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_phase: Option<String>,
+    /// Audible time at the last persisted transition, resumed after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audible_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snooze_until_utc: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_error: Option<String>,
+}
+
+impl SessionRecord {
+    /// The time the session's age is measured from (`started_at || created_at`).
+    fn started(&self) -> DateTime<Utc> {
+        self.started_at.unwrap_or(self.created_at)
+    }
+
+    /// `ended_at || created_at`, which the retention purge compares.
+    fn timestamp(&self) -> DateTime<Utc> {
+        self.ended_at.unwrap_or(self.created_at)
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -126,6 +161,8 @@ struct Snapshot {
     alarms: Vec<Alarm>,
     sessions: Vec<SessionRecord>,
     buttons: Vec<ButtonRecord>,
+    /// The stored preference; `Settings` defaults it to true.
+    #[serde(default = "default_true")]
     smartphone_dismiss_enabled: bool,
 }
 
@@ -134,7 +171,6 @@ struct ActiveSession {
     alarm: Alarm,
     test_mode: bool,
     smartphone_dismiss_allowed: bool,
-    created_at: DateTime<Utc>,
 }
 
 struct ScheduleEntry {
@@ -148,23 +184,36 @@ struct Pairing {
     expires_at: DateTime<Utc>,
 }
 
-/// A session that was ringing when the device restarted.
-struct Recovery {
+/// A session the scheduler could not start (`{reason, alarm_id, occurrence}`).
+struct SchedulerError {
+    reason: &'static str,
     alarm_id: String,
     scheduled_for: DateTime<Utc>,
-    created_at: DateTime<Utc>,
 }
 
 pub struct Device {
     pub(crate) platform: Platform,
+    /// Sorted by local time then id (`sorted_alarms/1`).
     alarms: Vec<Alarm>,
     sessions: Vec<SessionRecord>,
     buttons: Vec<ButtonRecord>,
-    smartphone_dismiss_enabled: bool,
+    /// The stored preference; [`Device::smartphone_dismiss_enabled`] applies
+    /// the platform gate.
+    smartphone_dismiss_setting: bool,
     active: Option<ActiveSession>,
     schedule: Vec<ScheduleEntry>,
     pairing: Option<Pairing>,
-    recovery: Option<Recovery>,
+    /// Id of the session that was running when the device restarted, resumed
+    /// or expired on the first trusted tick (`SessionRecovery`).
+    recovery: Option<String>,
+    /// Side effects of [`Device::refresh_schedule`], returned by the next tick.
+    pending: Outcome,
+    /// Monotonic time of the last retention purge.
+    last_purge_ms: Option<u64>,
+    /// `Scheduler` state reported by [`Device::scheduler_status`].
+    last_tick_at: Option<DateTime<Utc>>,
+    scheduler_errors: Vec<SchedulerError>,
+    triggers: u64,
     pub(crate) light: Option<LightScene>,
     pub(crate) cache: CommandCache,
     extra_sounds: Vec<String>,
@@ -177,11 +226,16 @@ impl Device {
             alarms: Vec::new(),
             sessions: Vec::new(),
             buttons: Vec::new(),
-            smartphone_dismiss_enabled: false,
+            smartphone_dismiss_setting: true,
             active: None,
             schedule: Vec::new(),
             pairing: None,
             recovery: None,
+            pending: Outcome::default(),
+            last_purge_ms: None,
+            last_tick_at: None,
+            scheduler_errors: Vec::new(),
+            triggers: 0,
             light: None,
             cache: CommandCache::default(),
             extra_sounds: Vec::new(),
@@ -189,8 +243,10 @@ impl Device {
     }
 
     /// Restores the state saved by [`Device::snapshot`]. A session that was
-    /// still ringing is marked interrupted and rings again on the next
-    /// trusted tick.
+    /// still running resumes on the first trusted tick under its own id, with
+    /// its audible time, snooze count and snooze deadline, or is recorded
+    /// `timed_out` / `expired_during_restart` once older than the maximum
+    /// session (`SessionRecovery`).
     pub fn restore(platform: Platform, snapshot: &[u8]) -> core::result::Result<Self, SnapshotError> {
         let snapshot: Snapshot = serde_json::from_slice(snapshot).map_err(|_| SnapshotError)?;
         if snapshot.version != SNAPSHOT_VERSION {
@@ -198,25 +254,16 @@ impl Device {
         }
         let mut device = Self::new(platform);
         device.alarms = snapshot.alarms;
+        device.sort_alarms();
         device.sessions = snapshot.sessions;
         device.buttons = snapshot.buttons;
-        device.smartphone_dismiss_enabled = snapshot.smartphone_dismiss_enabled;
-
-        if let Some(record) = device
+        device.smartphone_dismiss_setting = snapshot.smartphone_dismiss_enabled;
+        device.recovery = device
             .sessions
-            .iter_mut()
-            .find(|record| record.ended_at.is_none() && !is_terminal(&record.state))
-        {
-            if !record.test_mode {
-                device.recovery = Some(Recovery {
-                    alarm_id: record.alarm_id.clone(),
-                    scheduled_for: record.scheduled_for,
-                    created_at: record.created_at,
-                });
-            }
-            record.state = "interrupted".into();
-            record.terminal_reason = Some("restart".into());
-        }
+            .iter()
+            .take(RECOVERY_WINDOW)
+            .find(|record| ACTIVE_STATES.contains(&record.state.as_str()))
+            .map(|record| record.id.clone());
         Ok(device)
     }
 
@@ -227,7 +274,7 @@ impl Device {
             alarms: self.alarms.clone(),
             sessions: self.sessions.clone(),
             buttons: self.buttons.clone(),
-            smartphone_dismiss_enabled: self.smartphone_dismiss_enabled,
+            smartphone_dismiss_enabled: self.smartphone_dismiss_setting,
         };
         serde_json::to_vec(&snapshot).expect("snapshot always serializes")
     }
@@ -246,22 +293,84 @@ impl Device {
     // ----- Scheduler (`RobineWake.Scheduler`) -------------------------------
 
     /// Recomputes the next occurrence of every enabled alarm. Call it after
-    /// the clock becomes trusted or jumps.
+    /// the clock becomes trusted or jumps. An occurrence that went by beyond
+    /// the catch-up window is recorded missed; that record is part of the
+    /// next [`Device::tick`]'s outcome.
     pub fn refresh_schedule(&mut self, ctx: &Context) {
+        let mut out = core::mem::take(&mut self.pending);
+        self.refresh(ctx, &mut out);
+        self.pending = out;
+    }
+
+    /// `Scheduler.refresh/1`.
+    fn refresh(&mut self, ctx: &Context, out: &mut Outcome) {
         self.schedule.clear();
-        for alarm in self.alarms.iter().filter(|alarm| alarm.enabled) {
+        let enabled: Vec<Alarm> = self.alarms.iter().filter(|alarm| alarm.enabled).cloned().collect();
+        for alarm in enabled {
+            // `maybe_record_expired_occurrence/2`, which only a trusted clock
+            // may decide: a wrong clock would mark a future occurrence missed
+            // and so keep it from ringing.
+            if ctx.clock_trusted {
+                self.record_expired_occurrence(&alarm, ctx, out);
+            }
+            if !self.alarm(&alarm.id).is_some_and(|current| current.enabled) {
+                continue;
+            }
             let from = ctx.now - Duration::seconds(CATCH_UP_SECONDS + alarm.prewake_seconds);
             if let Some(occurrence) = alarm.next_occurrence(from) {
-                self.schedule.push(entry_for(alarm, occurrence.with_timezone(&Utc)));
+                self.schedule.push(entry_for(&alarm, occurrence.with_timezone(&Utc)));
             }
         }
+    }
+
+    /// The last occurrence before the catch-up window, if it is not older
+    /// than the alarm and left no session, is recorded missed.
+    fn record_expired_occurrence(&mut self, alarm: &Alarm, ctx: &Context, out: &mut Outcome) {
+        let catch_up_start = ctx.now - Duration::seconds(CATCH_UP_SECONDS);
+        let Some(previous) = alarm.previous_occurrence(catch_up_start) else {
+            return;
+        };
+        let previous = previous.with_timezone(&Utc);
+        if previous >= alarm.created_at && !self.session_recorded(&alarm.id, previous) {
+            self.record_missed(alarm, previous, "catch_up_expired", ctx, out);
+        }
+    }
+
+    /// `Scheduler.status_map/1`: whether alarms are armed, the next
+    /// occurrence of each, the last tick, the start failures and the number
+    /// of sessions started (scheduled and `alarm.trigger*`).
+    pub fn scheduler_status(&self, ctx: &Context) -> Value {
+        let next: Map<String, Value> = self
+            .schedule
+            .iter()
+            .filter_map(|entry| {
+                let alarm = self.alarm(&entry.alarm_id)?;
+                let local = entry.scheduled_for.with_timezone(&alarm.tz());
+                Some((entry.alarm_id.clone(), Value::String(iso8601(&local))))
+            })
+            .collect();
+        let errors: Vec<Value> = self
+            .scheduler_errors
+            .iter()
+            .map(|error| json!([error.reason, error.alarm_id, iso8601(&error.scheduled_for)]))
+            .collect();
+        json!({
+            "state": if ctx.clock_trusted { "healthy" } else { "degraded" },
+            "armed": ctx.clock_trusted,
+            "next": next,
+            "last_tick_at": self.last_tick_at.as_ref().map(iso8601),
+            "errors": errors,
+            "triggers": self.triggers,
+        })
     }
 
     /// Advances the scheduler and the active session. Call it about once a
     /// second.
     pub fn tick(&mut self, ctx: &Context) -> Outcome {
-        let mut out = Outcome::default();
+        let mut out = core::mem::take(&mut self.pending);
+        self.last_tick_at = Some(seconds(ctx.now));
         if ctx.clock_trusted {
+            self.purge_sessions(ctx, &mut out);
             self.recover(ctx, &mut out);
             let now = ctx.now;
             let (due, pending): (Vec<_>, Vec<_>) = core::mem::take(&mut self.schedule)
@@ -296,11 +405,21 @@ impl Device {
             .start_session(alarm.clone(), entry.scheduled_for, false, false, ctx, out)
             .is_ok()
         {
+            self.triggers += 1;
             if alarm.one_shot_date.is_some() {
                 self.disable_alarm(&alarm.id, out);
             }
         } else {
             self.record_missed(&alarm, entry.scheduled_for, "another_session_active", ctx, out);
+            self.scheduler_errors.insert(
+                0,
+                SchedulerError {
+                    reason: "active_session",
+                    alarm_id: alarm.id.clone(),
+                    scheduled_for: entry.scheduled_for,
+                },
+            );
+            self.scheduler_errors.truncate(MAX_SCHEDULER_ERRORS);
         }
 
         if alarm.enabled && alarm.one_shot_date.is_none() {
@@ -310,18 +429,78 @@ impl Device {
         }
     }
 
+    /// `SessionRecovery.run/0`: a session younger than `max_session_ms`
+    /// whose alarm still exists resumes (`WakeSession.restore/2`), any other
+    /// is recorded expired.
     fn recover(&mut self, ctx: &Context, out: &mut Outcome) {
-        let Some(recovery) = self.recovery.take() else {
+        let Some(id) = self.recovery.take() else {
             return;
         };
-        let Some(alarm) = self.alarm(&recovery.alarm_id).cloned() else {
+        let Some(record) = self.sessions.iter().find(|record| record.id == id).cloned() else {
             return;
         };
-        // `SessionRecovery`: a session younger than `max_session_ms` resumes.
-        let age_ms = (ctx.now - recovery.created_at).num_milliseconds();
-        let still_relevant = (0..=MAX_SESSION_MS).contains(&age_ms);
-        if still_relevant {
-            let _ = self.start_session(alarm, recovery.scheduled_for, false, false, ctx, out);
+        if self.active.is_some() {
+            // `{:error, :active_session}`: the record is left as it is.
+            return;
+        }
+        let now = seconds(ctx.now);
+        let age_ms = (ctx.now - record.started()).num_milliseconds();
+        let alarm = self.alarm(&record.alarm_id).cloned();
+        match alarm {
+            Some(alarm) if (0..=MAX_SESSION_MS).contains(&age_ms) => self.resume_session(alarm, record, now, out),
+            _ => {
+                self.update_record(&id, |record| {
+                    record.state = "timed_out".into();
+                    record.terminal_reason = Some("expired_during_restart".into());
+                    record.ended_at = Some(now);
+                });
+                out.changed(SESSION_CHANGED);
+            }
+        }
+    }
+
+    fn resume_session(&mut self, alarm: Alarm, record: SessionRecord, now: DateTime<Utc>, out: &mut Outcome) {
+        let test_mode = record.test_mode;
+        let smartphone_dismiss_allowed = test_mode || self.smartphone_dismiss_enabled();
+        let mut config = SessionConfig::from_alarm(&alarm, record.id.clone(), record.scheduled_for);
+        config.remote_dismiss_enabled = smartphone_dismiss_allowed && self.platform.remote_dismiss_enabled;
+        config.test_mode = test_mode;
+        let snoozed_until = record.snooze_until_utc.filter(|_| record.state == "snoozed");
+        let (core, effects) = WakeSession::restore(
+            record.id.clone(),
+            config,
+            record.scheduled_for,
+            record.started(),
+            record.audible_ms,
+            record.snooze_count.unwrap_or(0),
+            snoozed_until,
+            now,
+        );
+        light_effects(&effects, out);
+        self.active = Some(ActiveSession {
+            core,
+            alarm,
+            test_mode,
+            smartphone_dismiss_allowed,
+        });
+        self.sync_record();
+        out.changed(SESSION_CHANGED);
+    }
+
+    /// `Settings.purge_sessions/1`, at boot then every 24 hours.
+    fn purge_sessions(&mut self, ctx: &Context, out: &mut Outcome) {
+        let due = self
+            .last_purge_ms
+            .is_none_or(|last| ctx.monotonic_ms.saturating_sub(last) >= PURGE_INTERVAL_MS);
+        if !due {
+            return;
+        }
+        self.last_purge_ms = Some(ctx.monotonic_ms);
+        let cutoff = ctx.now - Duration::days(SESSION_RETENTION_DAYS);
+        let before = self.sessions.len();
+        self.sessions.retain(|record| record.timestamp() >= cutoff);
+        if self.sessions.len() != before {
+            out.persist = true;
         }
     }
 
@@ -339,6 +518,13 @@ impl Device {
         ctx: &Context,
         out: &mut Outcome,
     ) {
+        // `record_missed_if_current/4`: only for the alarm as it is now.
+        let current = self
+            .alarm(&alarm.id)
+            .is_some_and(|current| current.enabled && current.revision == alarm.revision);
+        if !current || self.session_recorded(&alarm.id, scheduled_for) {
+            return;
+        }
         let now = seconds(ctx.now);
         self.push_record(SessionRecord {
             id: robine_core::alarm::generate_id(),
@@ -347,9 +533,14 @@ impl Device {
             created_at: now,
             state: "missed".into(),
             test_mode: false,
-            snooze_count: 0,
+            snooze_count: None,
             terminal_reason: Some(reason.into()),
             ended_at: Some(now),
+            started_at: None,
+            audio_phase: None,
+            audible_ms: None,
+            snooze_until_utc: None,
+            audio_error: None,
         });
         if alarm.one_shot_date.is_some() {
             self.disable_alarm(&alarm.id, out);
@@ -363,6 +554,11 @@ impl Device {
             alarm.revision += 1;
             out.changed(STATE_CHANGED);
         }
+    }
+
+    fn sort_alarms(&mut self) {
+        self.alarms
+            .sort_by(|left, right| (left.local_time, &left.id).cmp(&(right.local_time, &right.id)));
     }
 
     // ----- Alarms (`RobineWake.Settings`) -----------------------------------
@@ -381,10 +577,11 @@ impl Device {
         if self.alarm(&alarm.id).is_some() {
             return Err(Error::Code("already_exists"));
         }
-        if self.alarms.len() >= MAX_ALARMS {
-            return Err(validation("alarm", "the device holds at most 24 alarms"));
+        if self.alarms.len() >= self.platform.limits.max_alarms {
+            return Err(validation("alarm", "the device holds no more alarms"));
         }
         self.alarms.push(alarm.clone());
+        self.sort_alarms();
         self.alarm_changed(ctx, out);
         Ok(alarm)
     }
@@ -409,6 +606,7 @@ impl Device {
         self.validate_sounds(&alarm)?;
 
         self.alarms[index] = alarm.clone();
+        self.sort_alarms();
         self.alarm_changed(ctx, out);
         Ok(alarm)
     }
@@ -429,7 +627,7 @@ impl Device {
     }
 
     fn alarm_changed(&mut self, ctx: &Context, out: &mut Outcome) {
-        self.refresh_schedule(ctx);
+        self.refresh(ctx, out);
         out.changed(STATE_CHANGED);
     }
 
@@ -501,7 +699,7 @@ impl Device {
         }
         let now = seconds(ctx.now);
         let id = robine_core::alarm::generate_id();
-        let smartphone_dismiss_allowed = test_mode || self.smartphone_dismiss_enabled;
+        let smartphone_dismiss_allowed = test_mode || self.smartphone_dismiss_enabled();
         let mut config = SessionConfig::from_alarm(&alarm, id.clone(), scheduled_for);
         config.remote_dismiss_enabled =
             smartphone_dismiss_allowed && self.platform.remote_dismiss_enabled;
@@ -521,19 +719,24 @@ impl Device {
             alarm_id: alarm.id.clone(),
             scheduled_for,
             created_at: now,
-            state: core.status.as_str().into(),
+            state: "starting".into(),
             test_mode,
-            snooze_count: 0,
+            snooze_count: Some(0),
             terminal_reason: None,
             ended_at: None,
+            started_at: Some(now),
+            audio_phase: None,
+            audible_ms: None,
+            snooze_until_utc: None,
+            audio_error: None,
         });
         self.active = Some(ActiveSession {
             core,
             alarm,
             test_mode,
             smartphone_dismiss_allowed,
-            created_at: now,
         });
+        self.sync_record();
         out.changed(SESSION_CHANGED);
         Ok(())
     }
@@ -545,7 +748,9 @@ impl Device {
         } else {
             seconds(ctx.now) + Duration::seconds(alarm.prewake_seconds)
         };
-        self.start_session(alarm, scheduled_for, true, strong, ctx, out)
+        self.start_session(alarm, scheduled_for, true, strong, ctx, out)?;
+        self.triggers += 1;
+        Ok(())
     }
 
     fn tick_session(&mut self, ctx: &Context, out: &mut Outcome) {
@@ -588,11 +793,28 @@ impl Device {
         if active.core.status.is_terminal() {
             self.finish(now, out);
         } else {
-            let state = active.core.status.as_str();
-            let id = active.core.id.clone();
-            self.update_record(&id, |record| record.state = state.into());
+            self.sync_record();
             out.changed(SESSION_CHANGED);
         }
+    }
+
+    /// `persist_state/1`: the running session's state into its record.
+    fn sync_record(&mut self) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let core = &active.core;
+        let (id, state, phase) = (core.id.clone(), core.status.as_str(), core.audio_phase.as_str());
+        let (count, audible, until, error) =
+            (core.snooze_count, core.audible_ms, core.snoozed_until, core.audio_error.clone());
+        self.update_record(&id, |record| {
+            record.state = state.into();
+            record.snooze_count = Some(count);
+            record.audio_phase = Some(phase.into());
+            record.audible_ms = Some(audible);
+            record.snooze_until_utc = until;
+            record.audio_error = error;
+        });
     }
 
     pub(crate) fn snooze(&mut self, ctx: &Context, out: &mut Outcome) -> Result<Value> {
@@ -604,16 +826,12 @@ impl Device {
             .map_err(|error| Error::Code(error.code()))?;
         light_effects(&effects, out);
 
-        let dto = session_dto(active, None);
+        let dto = session_dto(active);
         if effects.is_empty() {
             // Already snoozed.
             return Ok(dto);
         }
-        let (id, count) = (active.core.id.clone(), active.core.snooze_count);
-        self.update_record(&id, |record| {
-            record.state = "snoozed".into();
-            record.snooze_count = count;
-        });
+        self.sync_record();
         out.changed(SESSION_CHANGED);
         Ok(dto)
     }
@@ -631,20 +849,18 @@ impl Device {
         Ok(self.finish(now, out))
     }
 
+    /// `complete/2`: the terminal state, reason and end time are recorded.
     fn finish(&mut self, now: DateTime<Utc>, out: &mut Outcome) -> Value {
+        self.sync_record();
         let active = self.active.take().expect("finish requires an active session");
-        let state = active.core.status.as_str();
         let reason = active.core.terminal_reason.map(|reason| reason.as_str());
         let ended_at = active.core.ended_at.unwrap_or(now);
-        let snooze_count = active.core.snooze_count;
         self.update_record(&active.core.id, |record| {
-            record.state = state.into();
             record.terminal_reason = reason.map(Into::into);
             record.ended_at = Some(ended_at);
-            record.snooze_count = snooze_count;
         });
         out.changed(SESSION_CHANGED);
-        session_dto(&active, Some(ended_at))
+        session_dto(&active)
     }
 
     /// Id of the running wake session, which owns the speaker.
@@ -655,7 +871,7 @@ impl Device {
     pub fn active_session(&self) -> Value {
         self.active
             .as_ref()
-            .map_or(Value::Null, |active| session_dto(active, None))
+            .map_or(Value::Null, session_dto)
     }
 
     pub fn recent_sessions(&self, limit: usize) -> Vec<Value> {
@@ -669,15 +885,16 @@ impl Device {
             .collect()
     }
 
+    /// `Settings.erase_history/0` empties the history, the running
+    /// session's record included: it is no longer recorded.
     pub(crate) fn erase_history(&mut self, out: &mut Outcome) {
-        let active_id = self.active.as_ref().map(|active| active.core.id.clone());
-        self.sessions.retain(|record| Some(&record.id) == active_id.as_ref());
+        self.sessions.clear();
         out.changed(STATE_CHANGED);
     }
 
     fn push_record(&mut self, record: SessionRecord) {
         self.sessions.insert(0, record);
-        self.sessions.truncate(MAX_HISTORY);
+        self.sessions.truncate(self.platform.limits.max_history.max(1));
     }
 
     fn update_record(&mut self, id: &str, update: impl FnOnce(&mut SessionRecord)) {
@@ -690,9 +907,15 @@ impl Device {
 
     pub fn smartphone_dismiss(&self) -> Value {
         json!({
-            "enabled": self.smartphone_dismiss_enabled,
+            "enabled": self.smartphone_dismiss_enabled(),
             "locked": self.smartphone_dismiss_locked(),
         })
+    }
+
+    /// `Settings.smartphone_dismiss_enabled/0`: the stored preference (true
+    /// by default) behind the platform gate.
+    pub fn smartphone_dismiss_enabled(&self) -> bool {
+        self.platform.remote_dismiss_enabled && self.smartphone_dismiss_setting
     }
 
     fn smartphone_dismiss_locked(&self) -> bool {
@@ -703,7 +926,7 @@ impl Device {
         if self.smartphone_dismiss_locked() {
             return Err(Error::Code("smartphone_dismiss_setting_locked"));
         }
-        self.smartphone_dismiss_enabled = enabled;
+        self.smartphone_dismiss_setting = enabled;
         out.changed(STATE_CHANGED);
         Ok(json!({ "enabled": enabled, "locked": false }))
     }
@@ -726,7 +949,7 @@ impl Device {
                 })
             })
             .collect();
-        json!({
+        let mut status = json!({
             "state": if self.buttons.is_empty() { "unpaired" } else { "available" },
             "transport": "wifi",
             "protocol": MAC_DOMAIN,
@@ -740,7 +963,12 @@ impl Device {
                     .filter(|_| pairing_active)
                     .map(|pairing| iso8601(&pairing.expires_at)),
             },
-        })
+        });
+        if let RemoteButtonTransport::Lora { frequency_hz } = self.platform.remote_button_transport {
+            status["transport"] = json!("lora");
+            status["frequency_hz"] = json!(frequency_hz);
+        }
+        status
     }
 
     fn pairing_active(&self, ctx: &Context) -> bool {
@@ -862,9 +1090,18 @@ impl Device {
 
     // ----- Factory reset ------------------------------------------------------
 
-    pub(crate) fn factory_reset(&mut self, out: &mut Outcome) {
-        let platform = self.platform.clone();
-        *self = Self::new(platform);
+    /// `Settings.reset/0` and `RemoteButton.reset/0`: alarms, history,
+    /// buttons and settings go, the pairing window closes. A running session
+    /// keeps ringing until it is stopped, as the Elixir `WakeSession` process
+    /// outlives the reset; the idempotency cache stays (`CommandCache`).
+    pub(crate) fn factory_reset(&mut self, ctx: &Context, out: &mut Outcome) {
+        self.alarms.clear();
+        self.sessions.clear();
+        self.buttons.clear();
+        self.smartphone_dismiss_setting = true;
+        self.pairing = None;
+        self.recovery = None;
+        self.refresh(ctx, out);
         out.changed(STATE_CHANGED);
         out.publish(SESSION_CHANGED);
     }
@@ -911,18 +1148,14 @@ fn seconds(datetime: DateTime<Utc>) -> DateTime<Utc> {
     datetime.with_nanosecond(0).unwrap_or(datetime)
 }
 
-fn is_terminal(state: &str) -> bool {
-    matches!(state, "dismissed" | "timed_out" | "missed" | "interrupted")
-}
-
-fn session_dto(active: &ActiveSession, ended_at: Option<DateTime<Utc>>) -> Value {
+/// `session_dto/1` of the `WakeSession` public state, which has neither
+/// `created_at` nor `ended_at`.
+fn session_dto(active: &ActiveSession) -> Value {
     let map = json!({
         "id": active.core.id,
         "alarm_id": active.alarm.id,
         "state": active.core.status.as_str(),
         "terminal_reason": active.core.terminal_reason.map(|reason| reason.as_str()),
-        "created_at": iso8601(&active.created_at),
-        "ended_at": ended_at.as_ref().map(iso8601),
         "audio_phase": active.core.audio_phase.as_str(),
         "current_gain": active.core.current_gain,
         "snooze_count": active.core.snooze_count,

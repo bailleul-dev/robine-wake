@@ -381,6 +381,41 @@ impl WakeSession {
         }
     }
 
+    /// `WakeSession.restore/2` (`SessionRecovery`): resumes a session that was
+    /// active when the device restarted, under its own id. `started_at`,
+    /// `audible_ms` and `snooze_count` come from the persisted record; a
+    /// snooze whose deadline is still ahead keeps the speaker silent until
+    /// then, anything else rings again at once in the gentle phase, the ramp
+    /// anchored on the occurrence (`begin_ringing/1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        id: impl Into<String>,
+        config: SessionConfig,
+        scheduled_at: DateTime<Utc>,
+        started_at: DateTime<Utc>,
+        audible_ms: Option<i64>,
+        snooze_count: i64,
+        snoozed_until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> (Self, Vec<SessionEffect>) {
+        let mut session = Self::new(id, config, scheduled_at);
+        // `restored_integer(restored, "audible_ms", elapsed_ms)`.
+        let elapsed_ms = (now - started_at).num_milliseconds().max(0);
+        session.audible_ms = audible_ms.filter(|ms| *ms >= 0).unwrap_or(elapsed_ms);
+        session.snooze_count = snooze_count;
+        session.started_at = Some(started_at);
+        session.last_tick_at = Some(now);
+        let mut effects = Vec::new();
+        match snoozed_until.filter(|until| *until > now) {
+            Some(until) => {
+                session.status = SessionStatus::Snoozed;
+                session.snoozed_until = Some(until);
+            }
+            None => session.begin_ringing(now, &mut effects),
+        }
+        (session, effects)
+    }
+
     /// Pure step transition: updates the session and generates ordered side effects.
     pub fn step(
         &mut self,

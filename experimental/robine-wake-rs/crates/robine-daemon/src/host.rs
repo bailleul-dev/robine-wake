@@ -79,6 +79,8 @@ pub fn platform(config: &HostConfig) -> Platform {
         // The guide light is on the ESP32: its operations are the host's.
         light: None,
         light_pixels: 0,
+        remote_button_transport: robine_api::RemoteButtonTransport::Lora { frequency_hz: 868_100_000 },
+        limits: robine_api::Limits::PI,
     }
 }
 

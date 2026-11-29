@@ -65,6 +65,48 @@ pub struct Platform {
     pub light: Option<&'static str>,
     /// Pixels of that light, which `light.get` reports one by one.
     pub light_pixels: usize,
+    /// How the remote buttons reach the device, reported by
+    /// `remote_button.status`.
+    pub remote_button_transport: RemoteButtonTransport,
+    /// Sizes bounded by the memory of the board.
+    pub limits: Limits,
+}
+
+/// Radio link of the remote buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteButtonTransport {
+    /// Buttons post `remote_button.dismiss` over Wi-Fi (ESP32).
+    Wifi,
+    /// LoRa gateway (`RobineWake.LoRa`, Raspberry Pi).
+    Lora { frequency_hz: u32 },
+}
+
+/// Collection sizes. The Elixir firmware on the Raspberry Pi keeps 500
+/// sessions and 256 idempotency entries with no alarm limit; the ESP32 has
+/// to fit them in a few hundred kilobytes of RAM and flash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Alarms the device accepts (`validation_failed` beyond).
+    pub max_alarms: usize,
+    /// Wake sessions kept in the history, newest first (`Settings`).
+    pub max_history: usize,
+    /// Request ids remembered for idempotent replays (`CommandCache`).
+    pub command_cache_entries: usize,
+}
+
+impl Limits {
+    /// The Elixir firmware's: `Enum.take(500)`, `@maximum_entries 256`.
+    pub const PI: Limits = Limits {
+        max_alarms: usize::MAX,
+        max_history: 500,
+        command_cache_entries: 256,
+    };
+    /// The ESP32's RAM and its persistent snapshot.
+    pub const ESP32: Limits = Limits {
+        max_alarms: 24,
+        max_history: 20,
+        command_cache_entries: 32,
+    };
 }
 
 /// Per-call view of the outside world.
