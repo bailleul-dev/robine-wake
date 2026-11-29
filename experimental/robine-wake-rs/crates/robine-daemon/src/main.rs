@@ -3,39 +3,32 @@
 //! Phase 1: the alarm API prototype ported from the v1 repository
 //! (`experimental/robine-wake-rs`). See `doc/specs`.
 
-mod alarm;
 mod audio;
 mod cli;
 mod clock;
-mod command;
 mod events;
 mod guide_light;
+mod health;
+mod host;
 mod http;
-mod lora;
 mod mcp;
 mod mdns;
 mod night_radio;
-mod scheduler;
-mod session_manager;
+mod pi;
 mod sounds;
-mod store;
 mod v1file;
 mod watchdog;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use audio::{AlsaConfig, AlsaOutput, AudioSink};
 use clock::Clock;
-use command::CommandHandler;
 use events::EventStream;
+use host::{Host, HostConfig};
 use http::App;
 use mdns::MdnsResponder;
-use scheduler::Scheduler;
-use session_manager::SessionManager;
 use sounds::Sounds;
-use store::Store;
 
 /// Defaults resolve against the crate directory, never against the Elixir
 /// application's data file, so running the prototype cannot clobber it.
@@ -64,6 +57,15 @@ fn main() {
     run_daemon(port);
 }
 
+/// `:target` of the v1 application (`rpi3`), or `host` off the device.
+fn target() -> &'static str {
+    match std::env::var("ROBINE_TARGET").as_deref() {
+        Ok("rpi3") => "rpi3",
+        Ok("rpi0") => "rpi0",
+        _ => "host",
+    }
+}
+
 #[tokio::main]
 async fn run_daemon(port: u16) {
     let data = setting("ROBINE_RS_DATA", "data/robine_wake_rs.json");
@@ -72,8 +74,6 @@ async fn run_daemon(port: u16) {
     let custom_sounds_dir = setting("ROBINE_RS_CUSTOM_SOUNDS", "/data/sounds");
 
     let sounds = Arc::new(Sounds::with_custom(&sounds_dir, &custom_sounds_dir));
-    let sounds_for_store = Sounds::with_custom(&sounds_dir, &custom_sounds_dir);
-    let store = Arc::new(Store::open(&data, move |id| sounds_for_store.available(id)));
     let clock = Arc::new(Clock::new());
     if let Err(e) = sounds.ensure_default() {
         eprintln!("warning: cannot write the default alarm sound: {e}");
@@ -87,63 +87,30 @@ async fn run_daemon(port: u16) {
         }
         _ => Arc::new(AudioSink::new()),
     };
-    let events = EventStream::new();
-    let guide_light = guide_light::GuideLight::from_env();
-    let sessions = Arc::new(
-        SessionManager::new(audio.clone(), store.clone(), events.clone())
-            .with_guide_light(guide_light.clone()),
+    let host = Host::new(
+        HostConfig {
+            data: data.clone(),
+            http_port: port,
+            version: env!("CARGO_PKG_VERSION"),
+            target: target(),
+        },
+        clock,
+        EventStream::new(),
+        sounds,
+        audio,
+        guide_light::GuideLight::from_env(),
     );
-    let lora = Arc::new(lora::LoraService::new(
-        store.clone(),
-        sessions.clone(),
-        events.clone(),
-    ));
-    let _lora_handle = lora.clone().start();
-
-    // Generate AirPlay configuration if /run is writable (AUD-002)
-    let _ = audio::generate_shairport_config(std::path::Path::new("/run/shairport-sync.conf"));
-
-    let commands = Arc::new(
-        CommandHandler::with_lora(
-            store.clone(),
-            sessions.clone(),
-            clock.clone(),
-            sounds.clone(),
-            audio.clone(),
-            events.clone(),
-            Some(lora.clone()),
-        )
-        .with_guide_light(guide_light.clone()),
-    );
-    let scheduler = Arc::new(Scheduler::new(
-        store.clone(),
-        clock.clone(),
-        sessions.clone(),
-        events.clone(),
-    ));
-    let _scheduler_handle = scheduler.clone().start();
-
-    let mcp = Arc::new(mcp::McpHandler::new(
-        store.clone(),
-        sessions.clone(),
-        sounds.clone(),
-        clock.clone(),
-        events.clone(),
-        scheduler.clone(),
-    ));
+    host::start_ticker(host.clone());
+    tokio::spawn(host::run_audio(host.clone()));
 
     let app = Arc::new(App {
-        store,
-        events,
-        sounds,
-        clock,
-        audio,
-        sessions,
-        commands,
-        scheduler,
-        mcp,
+        host,
         web_dir: web_dir.clone(),
-        started: Instant::now(),
+        csrf_token: http::csrf_token(),
+        mcp_limiter: mcp::RateLimiter::default(),
+        mcp_allowed_origins: std::env::var("ROBINE_MCP_ALLOWED_ORIGINS")
+            .map(|origins| origins.split(',').map(|origin| origin.trim().to_string()).filter(|o| !o.is_empty()).collect())
+            .unwrap_or_default(),
     });
 
     eprintln!("robine-wake {}", env!("CARGO_PKG_VERSION"));
@@ -173,7 +140,25 @@ async fn run_daemon(port: u16) {
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
         .unwrap_or_else(|error| panic!("cannot bind port {port}: {error}"));
-    axum::serve(listener, http::router(app))
-        .await
-        .expect("http server");
+    let host = app.host.clone();
+    axum::serve(
+        listener,
+        http::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        // NightRadio.terminate/2: never leave the radios blocked behind us.
+        host.shutdown();
+        // Open SSE streams never end on their own.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::process::exit(0);
+        });
+    })
+    .await
+    .expect("http server");
 }

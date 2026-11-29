@@ -1,0 +1,451 @@
+//! The Raspberry Pi around [`robine_api::Device`].
+//!
+//! The device holds the v1 domain (settings, scheduler, wake sessions, naps,
+//! remote buttons, command protocol); the host gives it a clock, applies its
+//! outcomes (v1 settings file, server-sent events) and drives the hardware:
+//! the speaker follows [`Device::audio`], the guide light follows the wake
+//! session as `RobineWake.WakeSession` drives it, the radios follow the
+//! night radio window.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use robine_api::{Context, Device, Outcome, Platform};
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use crate::audio::AudioSink;
+use crate::clock::{Clock, ClockQuality};
+use crate::events::EventStream;
+use crate::guide_light::GuideLight;
+use crate::night_radio::{self, NightRadio, Rfkill};
+use crate::pi::{self, Pi};
+use crate::sounds::Sounds;
+use crate::v1file::{Extra, V1File};
+
+/// `Scheduler` and `WakeSession` tick period.
+pub const TICK: Duration = Duration::from_millis(250);
+
+/// What the speaker must play: `(session id, sound id, gain)`.
+pub type AudioTarget = Option<(String, String, i64)>;
+
+pub struct HostConfig {
+    pub data: PathBuf,
+    pub http_port: u16,
+    pub version: &'static str,
+    pub target: &'static str,
+}
+
+struct Inner {
+    device: Device,
+    extra: Extra,
+    night_radio: NightRadio,
+    /// Session id and state last seen, to follow transitions for the light.
+    light_session: Option<(String, String)>,
+    storage_error: Option<String>,
+}
+
+pub struct Host {
+    inner: Mutex<Inner>,
+    file: V1File,
+    config: HostConfig,
+    clock: Arc<Clock>,
+    events: EventStream,
+    sounds: Arc<Sounds>,
+    audio: Arc<AudioSink>,
+    light: Option<Arc<GuideLight>>,
+    audio_target: watch::Sender<AudioTarget>,
+    started: Instant,
+}
+
+pub fn platform(config: &HostConfig) -> Platform {
+    Platform {
+        target: config.target,
+        firmware_version: config.version,
+        http_port: config.http_port,
+        sounds: robine_api::sounds::BUNDLED,
+        // remote_dismiss_enabled: false in v1 production (config/config.exs):
+        // the sleeper gets up and presses the remote button.
+        remote_dismiss_enabled: std::env::var("ROBINE_REMOTE_DISMISS_ENABLED").as_deref() == Ok("true"),
+        audio_available: true,
+        // The guide light is on the ESP32: its operations are the host's.
+        light: None,
+        light_pixels: 0,
+    }
+}
+
+impl Host {
+    pub fn new(
+        config: HostConfig,
+        clock: Arc<Clock>,
+        events: EventStream,
+        sounds: Arc<Sounds>,
+        audio: Arc<AudioSink>,
+        light: Option<Arc<GuideLight>>,
+    ) -> Arc<Self> {
+        let file = V1File::new(&config.data);
+        let now = Utc::now();
+        let (device, extra, storage_error) = match file.load(now) {
+            Ok(Some((snapshot, extra))) => match Device::restore(platform(&config), &snapshot) {
+                Ok(device) => (device, extra, None),
+                Err(_) => (Device::new(platform(&config)), Extra::default(), Some("snapshot_rejected".into())),
+            },
+            Ok(None) => (Device::new(platform(&config)), Extra::default(), None),
+            Err(error) => {
+                eprintln!("host: {} unreadable, starting empty: {}", config.data.display(), error.0);
+                (Device::new(platform(&config)), Extra::default(), Some(error.0))
+            }
+        };
+        let (audio_target, _) = watch::channel(None);
+        let host = Arc::new(Self {
+            inner: Mutex::new(Inner {
+                device,
+                extra,
+                night_radio: NightRadio::new(Rfkill::from_env()),
+                light_session: None,
+                storage_error,
+            }),
+            file,
+            config,
+            clock,
+            events,
+            sounds,
+            audio,
+            light,
+            audio_target,
+            started: Instant::now(),
+        });
+        {
+            let mut inner = host.inner.lock().unwrap();
+            let ctx = host.context();
+            inner.device.set_extra_sounds(host.imported_sound_ids());
+            inner.device.refresh_schedule(&ctx);
+        }
+        host
+    }
+
+    fn imported_sound_ids(&self) -> Vec<String> {
+        self.sounds
+            .list()
+            .iter()
+            .filter_map(|sound| sound.get("id").and_then(Value::as_str).map(String::from))
+            .collect()
+    }
+
+    pub fn monotonic_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    pub fn clock_trusted(&self) -> bool {
+        self.clock.quality() == ClockQuality::Trusted
+    }
+
+    fn context(&self) -> Context {
+        Context {
+            now: Utc::now(),
+            monotonic_ms: self.monotonic_ms(),
+            clock_trusted: self.clock_trusted(),
+            ipv4: ipv4_addresses().first().copied(),
+        }
+    }
+
+    /// One `POST /api/v1/command` body. Blocking: the guide light answers
+    /// over the UART within seconds; call it off the async runtime.
+    pub fn command(&self, request: &[u8]) -> Vec<u8> {
+        let status = self.status();
+        let mut inner = self.inner.lock().unwrap();
+        let ctx = self.context();
+        let Inner { device, extra, night_radio, .. } = &mut *inner;
+        let mut ext = Pi {
+            extra,
+            night_radio,
+            light: self.light.as_ref(),
+            status: &status,
+            clock_trusted: ctx.clock_trusted,
+            monotonic_ms: ctx.monotonic_ms,
+        };
+        let (response, outcome) = device.handle_with(request, &ctx, &mut ext);
+        self.apply(&mut inner, outcome, &ctx);
+        response
+    }
+
+    /// Runs one command and returns its decoded `body` or error, for the
+    /// REST routes and MCP tools that share the operations.
+    pub fn call(&self, op: &str, body: Value) -> Result<Value, Value> {
+        let request = json!({ "v": 1, "op": op, "body": body });
+        let response: Value =
+            serde_json::from_slice(&self.command(&serde_json::to_vec(&request).unwrap())).unwrap_or(Value::Null);
+        match response["status"].as_str() {
+            Some("ok") => Ok(response["body"].clone()),
+            _ => Err(response["error"].clone()),
+        }
+    }
+
+    /// Advances the scheduler, the session and the night radio.
+    pub fn tick(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let ctx = self.context();
+        let mut outcome = inner.device.tick(&ctx);
+        let config = night_radio::config(inner.extra.settings.get("night_radio"));
+        let session_active = inner.device.active_session_id().is_some();
+        if inner
+            .night_radio
+            .tick(ctx.monotonic_ms, &config, ctx.now, ctx.clock_trusted, session_active)
+        {
+            outcome.events.push(robine_api::STATE_CHANGED);
+        }
+        self.apply(&mut inner, outcome, &ctx);
+    }
+
+    /// The clock became trusted or jumped (NTP, `clock.confirm`).
+    pub fn clock_changed(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let ctx = self.context();
+        inner.device.refresh_schedule(&ctx);
+    }
+
+    /// A sound was imported: alarms may reference it.
+    pub fn sounds_changed(&self) {
+        let ids = self.imported_sound_ids();
+        self.inner.lock().unwrap().device.set_extra_sounds(ids);
+        self.events.publish(robine_api::STATE_CHANGED, None);
+    }
+
+    fn apply(&self, inner: &mut Inner, outcome: Outcome, ctx: &Context) {
+        if outcome.clock_confirmed {
+            self.clock.confirm();
+            inner.device.refresh_schedule(&self.context());
+        }
+        if outcome.persist {
+            match self.file.save(&inner.device.snapshot(), &inner.extra, ctx.now) {
+                Ok(()) => inner.storage_error = None,
+                Err(error) => {
+                    eprintln!("host: cannot save {}: {error}", self.file.path().display());
+                    inner.storage_error = Some(error.to_string());
+                }
+            }
+        }
+        for event in &outcome.events {
+            self.events.publish(event, None);
+        }
+        self.follow_audio(inner);
+        self.follow_light(inner);
+    }
+
+    fn follow_audio(&self, inner: &Inner) {
+        let target = inner.device.audio().and_then(|output| {
+            let session = inner.device.active_session_id()?;
+            Some((session.to_string(), output.sound_id.to_string(), output.gain))
+        });
+        self.audio_target.send_if_modified(|current| {
+            if *current != target {
+                *current = target;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// `WakeSession.start_dawn/2` and `light_off/1`: the dawn starts with the
+    /// ringing and reaches daylight at the alarm time; the light goes off
+    /// while snoozed, and at the end unless the alarm leaves it on.
+    fn follow_light(&self, inner: &mut Inner) {
+        let Some(light) = &self.light else { return };
+        let session = inner.device.active_session();
+        let current = session["id"]
+            .as_str()
+            .map(|id| (id.to_string(), session["state"].as_str().unwrap_or_default().to_string()));
+        if current == inner.light_session {
+            return;
+        }
+        let previous = std::mem::replace(&mut inner.light_session, current.clone());
+        let alarm_id = session["alarm_id"].as_str().map(String::from).or_else(|| {
+            previous
+                .as_ref()
+                .and_then(|(id, _)| inner.device.recent_sessions(1).first().filter(|s| s["id"] == id.as_str()).and_then(|s| s["alarm_id"].as_str().map(String::from)))
+        });
+        let alarm = alarm_id.and_then(|id| inner.device.alarms().iter().find(|alarm| alarm.id == id).cloned());
+        let Some(alarm) = alarm.filter(|alarm| alarm.light_profile.enabled) else { return };
+
+        match (&previous, &current) {
+            (_, Some((_, state))) if state == "ringing" => {
+                let target = alarm
+                    .next_occurrence(Utc::now() - chrono::Duration::seconds(alarm.prewake_seconds))
+                    .map(|at| at.with_timezone(&Utc));
+                let remaining = target.map_or(1, |at| (at - Utc::now()).num_milliseconds().max(1));
+                light.start_program(json!({ "program": "dawn", "duration_ms": remaining }));
+            }
+            (_, Some((_, state))) if state == "snoozed" => {
+                light.start_program(json!({ "program": "off" }));
+            }
+            (Some(_), None) => {
+                let ended = inner.device.recent_sessions(1);
+                let state = ended.first().and_then(|s| s["state"].as_str()).unwrap_or_default();
+                let leaves_on = format!("{:?}", alarm.light_profile.end_behavior).to_lowercase() == "leave";
+                if !matches!(state, "dismissed" | "timed_out") || !leaves_on {
+                    light.start_program(json!({ "program": "off" }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Receives what the speaker must play; drive it with [`run_audio`].
+    pub fn audio_target(&self) -> watch::Receiver<AudioTarget> {
+        self.audio_target.subscribe()
+    }
+
+    pub fn audio(&self) -> &Arc<AudioSink> {
+        &self.audio
+    }
+
+    pub fn shutdown(&self) {
+        self.inner.lock().unwrap().night_radio.shutdown();
+    }
+
+    /// Payload inputs of the Pi extension.
+    fn status(&self) -> pi::Status {
+        pi::Status {
+            health: self.health_without_session(),
+            sounds: self.sounds.list(),
+            lora: json!({ "state": "disabled", "frequency_hz": null }),
+            http_port: self.config.http_port,
+        }
+    }
+
+    fn health_without_session(&self) -> Value {
+        let inner = self.inner.lock();
+        let (storage_error, night_radio, active_session) = match &inner {
+            Ok(inner) => {
+                let config = night_radio::config(inner.extra.settings.get("night_radio"));
+                (
+                    inner.storage_error.clone(),
+                    inner.night_radio.status(&config),
+                    inner.device.active_session(),
+                )
+            }
+            Err(_) => (Some("poisoned".into()), Value::Null, Value::Null),
+        };
+        drop(inner);
+        crate::health::snapshot(crate::health::Inputs {
+            version: self.config.version,
+            target: self.config.target,
+            uptime_ms: self.monotonic_ms(),
+            clock_trusted: self.clock_trusted(),
+            audio: self.audio.output_status(),
+            ipv4: ipv4_addresses(),
+            night_radio,
+            storage_error,
+            active_session,
+            guide_light: self.light.as_ref().map(|light| light.status()),
+        })
+    }
+
+    /// `Health.snapshot/0`.
+    pub fn health(&self) -> Value {
+        self.health_without_session()
+    }
+
+    /// Read access for the REST routes, MCP and diagnostics.
+    pub fn with_device<T>(&self, read: impl FnOnce(&Device, &Extra) -> T) -> T {
+        let inner = self.inner.lock().unwrap();
+        read(&inner.device, &inner.extra)
+    }
+
+    pub fn night_radio_status(&self) -> Value {
+        let inner = self.inner.lock().unwrap();
+        let config = night_radio::config(inner.extra.settings.get("night_radio"));
+        inner.night_radio.status(&config)
+    }
+
+    pub fn events(&self) -> &EventStream {
+        &self.events
+    }
+
+    pub fn sounds(&self) -> &Arc<Sounds> {
+        &self.sounds
+    }
+}
+
+/// Plays what the device asks for (`Audio.play/2`, `set_gain/2`, `stop/1`).
+pub async fn run_audio(host: Arc<Host>) {
+    use robine_ports::AudioPort;
+    let mut target = host.audio_target();
+    let mut playing: AudioTarget = None;
+    loop {
+        let wanted = target.borrow_and_update().clone();
+        match (&playing, &wanted) {
+            (Some((session, sound, gain)), Some((next_session, next_sound, next_gain)))
+                if session == next_session && sound == next_sound =>
+            {
+                if gain != next_gain {
+                    let _ = host.audio().set_gain(next_session, *next_gain).await;
+                }
+            }
+            (current, Some((session, sound, gain))) => {
+                if let Some((previous, _, _)) = current {
+                    let _ = host.audio().stop(previous).await;
+                }
+                if let Err(error) = host.audio().play(session, sound, *gain).await {
+                    eprintln!("audio: cannot play {sound}: {error}");
+                }
+            }
+            (Some((session, _, _)), None) => {
+                let _ = host.audio().stop(session).await;
+            }
+            (None, None) => {}
+        }
+        playing = wanted;
+        if target.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The ticker: `Scheduler` and `WakeSession` timers, the night radio.
+pub fn start_ticker(host: Arc<Host>) {
+    std::thread::Builder::new()
+        .name("ticker".into())
+        .spawn(move || {
+            let mut trusted = host.clock_trusted();
+            loop {
+                std::thread::sleep(TICK);
+                let now_trusted = host.clock_trusted();
+                if now_trusted != trusted {
+                    trusted = now_trusted;
+                    host.clock_changed();
+                }
+                host.tick();
+            }
+        })
+        .expect("cannot start the ticker");
+}
+
+/// IPv4 addresses of the up, non-loopback interfaces (`Network.status/0`).
+pub fn ipv4_addresses() -> Vec<[u8; 4]> {
+    let mut addresses = Vec::new();
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return addresses;
+        }
+        let mut cursor = list;
+        while !cursor.is_null() {
+            let entry = &*cursor;
+            cursor = entry.ifa_next;
+            if entry.ifa_addr.is_null() || (*entry.ifa_addr).sa_family as i32 != libc::AF_INET {
+                continue;
+            }
+            if entry.ifa_flags & libc::IFF_LOOPBACK as u32 != 0 || entry.ifa_flags & libc::IFF_UP as u32 == 0 {
+                continue;
+            }
+            let address = &*(entry.ifa_addr as *const libc::sockaddr_in);
+            addresses.push(u32::from_be(address.sin_addr.s_addr).to_be_bytes());
+        }
+        libc::freeifaddrs(list);
+    }
+    addresses
+}

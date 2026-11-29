@@ -354,7 +354,7 @@ impl Device {
 
     // ----- Alarms (`RobineWake.Settings`) -----------------------------------
 
-    pub(crate) fn alarms(&self) -> &[Alarm] {
+    pub fn alarms(&self) -> &[Alarm] {
         &self.alarms
     }
 
@@ -625,13 +625,18 @@ impl Device {
         session_dto(&active, Some(ended_at))
     }
 
-    pub(crate) fn active_session(&self) -> Value {
+    /// Id of the running wake session, which owns the speaker.
+    pub fn active_session_id(&self) -> Option<&str> {
+        self.active.as_ref().map(|active| active.core.id.as_str())
+    }
+
+    pub fn active_session(&self) -> Value {
         self.active
             .as_ref()
             .map_or(Value::Null, |active| session_dto(active, None))
     }
 
-    pub(crate) fn recent_sessions(&self, limit: usize) -> Vec<Value> {
+    pub fn recent_sessions(&self, limit: usize) -> Vec<Value> {
         self.sessions
             .iter()
             .take(limit)
@@ -661,7 +666,7 @@ impl Device {
 
     // ----- Smartphone dismiss setting ----------------------------------------
 
-    pub(crate) fn smartphone_dismiss(&self) -> Value {
+    pub fn smartphone_dismiss(&self) -> Value {
         json!({
             "enabled": self.smartphone_dismiss_enabled,
             "locked": self.smartphone_dismiss_locked(),
@@ -683,7 +688,7 @@ impl Device {
 
     // ----- Remote button (`RobineWake.RemoteButton`) -------------------------
 
-    pub(crate) fn remote_button_status(&self, ctx: &Context) -> Value {
+    pub fn remote_button_status(&self, ctx: &Context) -> Value {
         let pairing_active = self.pairing_active(ctx);
         let mut buttons: Vec<&ButtonRecord> = self.buttons.iter().collect();
         buttons.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));

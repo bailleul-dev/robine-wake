@@ -1,546 +1,200 @@
-//! HTTP surface: the alarm subset of `RobineWakeWeb.Router`, same paths, same
-//! JSON envelopes, same status codes.
+//! HTTP surface (`RobineWakeWeb.Router`): same paths, plugs, JSON envelopes
+//! and status codes, over the device operations of [`Host`].
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::routing::{delete, get, patch, post};
+use axum::Router;
 use chrono::Utc;
 use futures::stream::{self, Stream, StreamExt};
-use serde_json::{json, Map, Value};
+use robine_api::Device;
+use robine_core::Alarm;
+use serde_json::{json, Value};
 use sha2::Digest;
 use tokio_stream::wrappers::BroadcastStream;
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::services::ServeDir;
 
-use crate::alarm::Alarm;
-use crate::audio::AudioSink;
-use crate::clock::Clock;
-use crate::command::{CommandEnvelope, CommandHandler, CommandResponse};
-use crate::events::EventStream;
-use crate::scheduler::Scheduler;
-use crate::session_manager::SessionManager;
-use crate::sounds::Sounds;
-use crate::store::{Store, StoreError};
-
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const TARGET: &str = "host-rs-experimental";
+use crate::host::Host;
+use crate::mcp::{self, RateLimiter, Reply};
 
 pub struct App {
-    pub store: Arc<Store>,
-    pub events: EventStream,
-    pub sounds: Arc<Sounds>,
-    pub clock: Arc<Clock>,
-    #[allow(dead_code)]
-    pub audio: Arc<AudioSink>,
-    pub sessions: Arc<SessionManager>,
-    pub commands: Arc<CommandHandler>,
-    pub scheduler: Arc<Scheduler>,
-    pub mcp: Arc<crate::mcp::McpHandler>,
+    pub host: Arc<Host>,
     pub web_dir: PathBuf,
-    pub started: Instant,
+    /// `RobineWakeWeb.CSRF`: one token per boot.
+    pub csrf_token: String,
+    pub mcp_limiter: RateLimiter,
+    /// `mcp_allowed_origins`.
+    pub mcp_allowed_origins: Vec<String>,
 }
 
 type Shared = Arc<App>;
 
+const LEGACY_PAGE: &str = include_str!("legacy.html");
+
+pub fn csrf_token() -> String {
+    use base64::Engine;
+    let mut bytes = [0u8; 32];
+    for chunk in bytes.chunks_mut(16) {
+        chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
 pub fn router(app: Shared) -> Router {
-    let index = app.web_dir.join("index.html");
-    let web = ServeDir::new(&app.web_dir).fallback(ServeFile::new(index));
+    // Plug.Static serves the Expo bundle before the router; anything else
+    // the router does not know is a JSON 404.
+    let assets = ServeDir::new(&app.web_dir).fallback(axum::routing::any(not_found).with_state(app.clone()));
 
     Router::new()
         .route("/health", get(health))
-        .route("/api/state", get(state))
-        .route("/api/time/confirm", post(confirm_time))
         .route("/api/v1/command", post(command))
-        .route("/api/alarms", get(list_alarms).post(create_alarm))
-        .route("/api/alarms/preview", post(preview_alarm))
-        .route(
-            "/api/alarms/{id}",
-            axum::routing::patch(update_alarm).delete(delete_alarm),
-        )
-        .route("/api/alarms/{id}/trigger", post(trigger_alarm))
-        .route(
-            "/api/alarms/{id}/trigger-strong",
-            post(trigger_strong_alarm),
-        )
-        .route("/api/session/snooze", post(snooze_session))
-        .route("/api/session/dismiss", post(dismiss_session))
-        .route(
-            "/api/settings/smartphone-dismiss",
-            axum::routing::patch(set_smartphone_dismiss),
-        )
-        .route("/api/history", axum::routing::delete(clear_history))
-        .route("/api/factory-reset", post(factory_reset))
-        .route("/api/nap/start", post(start_nap))
-        .route("/api/nap/cancel", post(cancel_nap))
-        .route("/api/sounds", get(sounds).post(upload_sound))
-        .route("/api/export", get(export_configuration))
-        .route("/api/diagnostics", get(diagnostics))
         .route("/api/v1/events", get(events))
-        .route("/api/breathing/start", post(breathing_unavailable))
-        .route("/api/breathing/volume", post(breathing_unavailable))
-        .route("/api/breathing/stop", post(breathing_unavailable))
-        .route("/mcp", post(mcp_post).get(mcp_get_not_allowed))
-        .fallback_service(web)
+        .route("/mcp", get(mcp_get).post(mcp_post))
+        .route("/setup", get(|| async { redirect("/") }))
+        .route("/api/setup", post(|| async { json(410, json!({ "state": "local_access", "next": "/" })) }))
+        .route("/", get(web_index))
+        .route("/matin", get(web_index))
+        .route("/soir", get(web_index))
+        .route("/alarmes", get(web_index))
+        .route("/reveil", get(web_index))
+        .route("/legacy", get(legacy))
+        .route("/beta", get(|| async { redirect("/") }))
+        .route("/api/state", get(state))
+        .route("/api/breathing/start", post(breathing))
+        .route("/api/breathing/volume", post(breathing))
+        .route("/api/breathing/stop", post(breathing))
+        .route("/api/alarms", get(list_alarms).post(create_alarm))
+        .route("/api/sounds", get(list_sounds).post(import_sound))
+        .route("/api/export", get(export))
+        .route("/api/diagnostics", get(diagnostics))
+        .route("/api/alarms/preview", post(preview_alarm))
+        .route("/api/alarms/{id}", patch(update_alarm).delete(delete_alarm))
+        .route("/api/alarms/{id}/trigger", post(trigger_alarm))
+        .route("/api/alarms/{id}/trigger-strong", post(trigger_strong))
+        .route("/api/session/snooze", post(snooze))
+        .route("/api/session/dismiss", post(dismiss))
+        .route("/api/settings/smartphone-dismiss", patch(smartphone_dismiss))
+        .route("/api/settings/night-radio", patch(night_radio))
+        .route("/api/simulation/observation", post(not_found))
+        .route("/api/camera/calibrate", post(not_found))
+        .route("/api/time/confirm", post(confirm_time))
+        .route("/api/remote-button/pairing", post(begin_pairing))
+        .route("/api/remote-button/{id}", delete(remove_button))
+        .route("/api/history", delete(erase_history))
+        .route("/api/factory-reset", post(factory_reset))
+        .fallback_service(assets)
+        .layer(middleware::from_fn_with_state(app.clone(), protect_csrf))
         .with_state(app)
 }
 
-async fn health(State(app): State<Shared>) -> Json<Value> {
-    Json(health_snapshot(&app))
+// ----- Helpers ---------------------------------------------------------------
+
+fn json(status: u16, payload: Value) -> Response {
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        [(header::CONTENT_TYPE, "application/json")],
+        payload.to_string(),
+    )
+        .into_response()
 }
 
-async fn confirm_time(State(app): State<Shared>) -> Json<Value> {
-    app.clock.confirm();
-    app.scheduler.notify();
-    let now = Utc::now();
-    Json(json!({
-        "status": "ok",
-        "clock": {
-            "now": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "quality": app.clock.quality(),
+fn no_content() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn redirect(to: &'static str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, to)], "").into_response()
+}
+
+/// `error_response/1`: the HTTP status of a v1 reason.
+fn error_status(code: &str) -> u16 {
+    match code {
+        "not_found" => 404,
+        "revision_conflict" | "active_session" | "no_active_session" | "smartphone_dismiss_setting_locked"
+        | "snooze_limit" | "snooze_disabled" => 409,
+        "smartphone_dismiss_disabled" => 403,
+        "rate_limited" => 429,
+        "remote_button_not_paired" | "pairing_window_closed" => 404,
+        "invalid_pairing_duration" | "invalid_button_id" | "invalid_button_name" | "invalid_remote_button_counter"
+        | "invalid_remote_button_signature" | "invalid_remote_button_command" => 422,
+        "invalid_sound" | "invalid_sound_id" | "invalid_size_or_digest" | "invalid_wave" | "not_pcm"
+        | "unsupported_channels" | "unsupported_sample_rate" | "unsupported_bit_depth" | "invalid_format_sizes"
+        | "invalid_file_sizes" => 422,
+        "validation_failed" => 422,
+        _ => 500,
+    }
+}
+
+/// `api_error/2` for a reason given as a v1 atom.
+fn api_error_code(reason: &str) -> Response {
+    let status = error_status(reason);
+    let code = match status {
+        422 if reason.starts_with("invalid_") && reason != "invalid_pairing_duration"
+            && !reason.starts_with("invalid_button") && !reason.starts_with("invalid_remote") =>
+        {
+            "invalid_sound"
         }
-    }))
-}
-
-async fn command(
-    State(app): State<Shared>,
-    Json(envelope): Json<CommandEnvelope>,
-) -> Json<CommandResponse> {
-    Json(app.commands.handle(envelope).await)
-}
-
-async fn trigger_alarm(State(app): State<Shared>, Path(id): Path<String>) -> Response {
-    let now = Utc::now();
-    let alarm = match app.store.list().into_iter().find(|a| a.id == id) {
-        Some(a) => a,
-        None => return api_error(StoreError::NotFound),
+        422 if matches!(reason, "not_pcm" | "unsupported_channels" | "unsupported_sample_rate" | "unsupported_bit_depth") => {
+            "invalid_sound"
+        }
+        500 => "internal_error",
+        _ => reason,
     };
+    json(status, json!({ "error": { "code": code, "details": reason } }))
+}
 
-    match app.sessions.trigger_alarm(&alarm, now).await {
-        Ok(session) => (
-            StatusCode::OK,
-            Json(json!({ "status": "ok", "data": session })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": { "code": "trigger_failed", "details": e } })),
-        )
-            .into_response(),
+/// `api_error/2` for a device error `{code, details}`.
+fn api_error(error: Value) -> Response {
+    let code = error["code"].as_str().unwrap_or("internal_error");
+    if code == "validation_failed" {
+        return json(422, json!({ "error": { "code": code, "details": error["details"] } }));
+    }
+    api_error_code(code)
+}
+
+async fn not_found() -> Response {
+    api_error_code("not_found")
+}
+
+/// The JSON body (`Plug.Parsers`): an empty or absent body is `%{}`.
+fn body_params(bytes: &Bytes) -> Result<Value, Response> {
+    if bytes.is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(value @ Value::Object(_)) => Ok(value),
+        // Plug wraps a non-object JSON body under `_json`.
+        Ok(other) => Ok(json!({ "_json": other })),
+        Err(_) => Err((StatusCode::BAD_REQUEST, "Malformed JSON").into_response()),
     }
 }
 
-async fn trigger_strong_alarm(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+/// Runs a device operation off the async runtime (the guide light answers
+/// over the UART).
+async fn call(app: &Shared, op: &'static str, body: Value) -> Result<Value, Value> {
+    let host = app.host.clone();
+    tokio::task::spawn_blocking(move || host.call(op, body))
+        .await
+        .unwrap_or_else(|_| Err(json!({ "code": "internal_error" })))
+}
+
+/// `alarm_json/1`.
+pub fn alarm_json(alarm: &Alarm) -> Value {
     let now = Utc::now();
-    let alarm = match app.store.list().into_iter().find(|a| a.id == id) {
-        Some(a) => a,
-        None => return api_error(StoreError::NotFound),
-    };
-
-    match app.sessions.trigger_alarm(&alarm, now).await {
-        Ok(_) => {
-            let escalate_time = now + chrono::Duration::seconds(305);
-            app.sessions.tick(escalate_time).await;
-            let snapshot = app.sessions.active_snapshot().unwrap_or(Value::Null);
-            (
-                StatusCode::OK,
-                Json(json!({ "status": "ok", "data": snapshot })),
-            )
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": { "code": "trigger_failed", "details": e } })),
-        )
-            .into_response(),
-    }
-}
-
-async fn snooze_session(State(app): State<Shared>) -> Response {
-    let now = Utc::now();
-    match app.sessions.snooze(now).await {
-        Ok(session) => (StatusCode::OK, Json(json!({ "status": "ok", "data": session }))).into_response(),
-        Err(e) if e == "max_snoozes_reached" => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": { "code": "max_snoozes_reached", "details": "max_snoozes_reached" } })),
-        ).into_response(),
-        Err(e) if e == "no_active_session" => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": { "code": "no_active_session", "details": "no_active_session" } })),
-        ).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "code": "snooze_failed", "details": e } })),
-        ).into_response(),
-    }
-}
-
-async fn dismiss_session(State(app): State<Shared>) -> Response {
-    let now = Utc::now();
-    match app.sessions.dismiss(robine_core::session::DismissSource::Smartphone, now).await {
-        Ok(session) => (StatusCode::OK, Json(json!({ "status": "ok", "data": session }))).into_response(),
-        Err(e) if e == "smartphone_dismiss_disabled" => (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": { "code": "smartphone_dismiss_disabled", "details": "smartphone_dismiss_disabled" } })),
-        ).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": { "code": "dismiss_failed", "details": e } })),
-        ).into_response(),
-    }
-}
-
-async fn set_smartphone_dismiss(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
-    let enabled = body
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    match app.store.set_smartphone_dismiss_enabled(enabled) {
-        Ok(()) => {
-            app.events.publish("state.changed", None);
-            (
-                StatusCode::OK,
-                Json(json!({ "status": "ok", "enabled": enabled })),
-            )
-                .into_response()
-        }
-        Err(e) => api_error(e),
-    }
-}
-
-async fn clear_history(State(app): State<Shared>) -> Response {
-    match app.store.clear_history() {
-        Ok(()) => {
-            app.events.publish("state.changed", None);
-            (
-                StatusCode::OK,
-                Json(json!({ "status": "ok", "history_erased": true })),
-            )
-                .into_response()
-        }
-        Err(e) => api_error(e),
-    }
-}
-
-async fn start_nap(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
-    let now = Utc::now();
-    let minutes = body
-        .get("duration_minutes")
-        .or_else(|| body.get("minutes"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-
-    match app.store.start_nap(minutes, now) {
-        Ok(alarm) => {
-            app.events.publish("state.changed", None);
-            app.scheduler.notify();
-            (
-                StatusCode::OK,
-                Json(json!({ "status": "ok", "data": alarm_json(&alarm, now) })),
-            )
-                .into_response()
-        }
-        Err(e) => api_error(e),
-    }
-}
-
-async fn cancel_nap(State(app): State<Shared>) -> Response {
-    match app.store.cancel_nap() {
-        Ok(()) => {
-            app.events.publish("state.changed", None);
-            app.scheduler.notify();
-            (
-                StatusCode::OK,
-                Json(json!({ "status": "ok", "cancelled": true })),
-            )
-                .into_response()
-        }
-        Err(e) => api_error(e),
-    }
-}
-
-async fn factory_reset(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
-    let confirmation = body
-        .get("confirmation")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if confirmation != "RESET" {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({
-                "error": {
-                    "code": "invalid_confirmation",
-                    "details": "confirmation must be RESET"
-                }
-            })),
-        )
-            .into_response();
-    }
-
-    match app.store.factory_reset() {
-        Ok(()) => {
-            app.events.publish("state.changed", None);
-            app.scheduler.notify();
-            (
-                StatusCode::OK,
-                Json(json!({ "state": "factory_reset", "next": "/" })),
-            )
-                .into_response()
-        }
-        Err(e) => api_error(e),
-    }
-}
-
-async fn upload_sound(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
-    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
-    let data_base64 = body
-        .get("data_base64")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let sha256 = body.get("sha256").and_then(Value::as_str).unwrap_or("");
-
-    match app.sounds.import_base64(id, data_base64, sha256) {
-        Ok(metadata) => (StatusCode::CREATED, Json(json!({ "data": metadata }))).into_response(),
-        Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": { "code": e.code(), "details": e.code() } })),
-        )
-            .into_response(),
-    }
-}
-
-async fn export_configuration(State(app): State<Shared>) -> Response {
-    let payload = app.store.export_configuration();
-    let json_string = serde_json::to_string_pretty(&payload).unwrap_or_default();
-    (
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"robine-wake-configuration.json\"",
-            ),
-        ],
-        json_string,
-    )
-        .into_response()
-}
-
-async fn diagnostics(State(app): State<Shared>) -> Response {
-    let now = Utc::now();
-    let config = app.store.export_configuration();
-    let health = health_snapshot(&app);
-    let recent_sessions = app.store.raw("sessions");
-
-    let files = json!({
-        "configuration.json": config,
-        "health.json": health,
-        "recent_sessions.json": recent_sessions,
-    });
-
-    let files_obj = files.as_object().unwrap();
-    let mut manifest = Vec::new();
-    for (name, val) in files_obj {
-        let encoded = serde_json::to_vec(val).unwrap_or_default();
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&encoded);
-        let digest = hex::encode(hasher.finalize());
-        manifest.push(json!({
-            "name": name,
-            "bytes": encoded.len(),
-            "sha256": digest,
-        }));
-    }
-    manifest.sort_by_key(|m| m["name"].as_str().unwrap_or("").to_string());
-
-    let payload = json!({
-        "format": "robine-wake-diagnostics",
-        "format_version": 1,
-        "generated_at": now.to_rfc3339(),
-        "manifest": manifest,
-        "files": files,
-    });
-
-    let json_string = serde_json::to_string_pretty(&payload).unwrap_or_default();
-    (
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"robine-wake-diagnostics.json\"",
-            ),
-        ],
-        json_string,
-    )
-        .into_response()
-}
-
-async fn breathing_unavailable() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({
-            "error": {
-                "code": "capability_unavailable",
-                "details": "breathing feature removed from v2 scope"
-            }
-        })),
-    )
-        .into_response()
-}
-
-async fn state(State(app): State<Shared>) -> Json<Value> {
-    let now = Utc::now();
-    Json(json!({
-        "health": health_snapshot(&app),
-        "clock": {
-            "now": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "quality": app.clock.quality(),
-        },
-        "alarms": app.store.list().iter().map(|alarm| alarm_json(alarm, now)).collect::<Vec<_>>(),
-        "sessions": app.store.raw("sessions"),
-        "active_session": app.sessions.active_snapshot(),
-        "smartphone_dismiss": {
-            "enabled": app.store.get_smartphone_dismiss_enabled(),
-            "locked": false,
-        },
-        "hue": { "state": "unavailable", "breathing": { "active": false } },
-        "hue_targets": [],
-        "remote_button": { "state": "available" },
-        "lora": { "state": "not_implemented" },
-    }))
-}
-
-async fn list_alarms(State(app): State<Shared>) -> Json<Value> {
-    let now = Utc::now();
-    let alarms: Vec<Value> = app
-        .store
-        .list()
-        .iter()
-        .map(|alarm| alarm_json(alarm, now))
-        .collect();
-    Json(json!({ "data": alarms }))
-}
-
-async fn preview_alarm(Json(body): Json<Value>) -> Response {
-    let now = Utc::now();
-    match Alarm::new(&body, now) {
-        Ok(alarm) => (
-            StatusCode::OK,
-            Json(json!({ "data": alarm_json(&alarm, now) })),
-        )
-            .into_response(),
-        Err(errors) => api_error(StoreError::Invalid(errors)),
-    }
-}
-
-async fn create_alarm(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
-    let now = Utc::now();
-    match app.store.create(&body, now) {
-        Ok(alarm) => {
-            app.events.publish("state.changed", None);
-            app.scheduler.notify();
-            (
-                StatusCode::CREATED,
-                Json(json!({ "data": alarm_json(&alarm, now) })),
-            )
-                .into_response()
-        }
-        Err(error) => api_error(error),
-    }
-}
-
-async fn update_alarm(
-    State(app): State<Shared>,
-    Path(id): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let now = Utc::now();
-    match app.store.update(&id, &body, now) {
-        Ok(alarm) => {
-            app.events.publish("state.changed", None);
-            app.scheduler.notify();
-            (
-                StatusCode::OK,
-                Json(json!({ "data": alarm_json(&alarm, now) })),
-            )
-                .into_response()
-        }
-        Err(error) => api_error(error),
-    }
-}
-
-async fn delete_alarm(
-    State(app): State<Shared>,
-    Path(id): Path<String>,
-    body: Option<Json<Value>>,
-) -> Response {
-    let revision = body
-        .as_ref()
-        .and_then(|Json(body)| body.get("revision").cloned());
-    match app.store.delete(&id, revision.as_ref()) {
-        Ok(()) => {
-            app.events.publish("state.changed", None);
-            app.scheduler.notify();
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(error) => api_error(error),
-    }
-}
-
-async fn sounds(State(app): State<Shared>) -> Json<Value> {
-    Json(json!({ "data": app.sounds.list() }))
-}
-
-async fn events(State(app): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
-    let last_event_id = headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
-    let subscription = app.events.subscribe(last_event_id);
-
-    let ready = SseEvent::default().id(subscription.sequence.to_string()).event("ready").data(
-        json!({ "v": 1, "id": subscription.sequence, "event": "ready", "at": null, "data": null }).to_string(),
-    );
-    let replay = subscription.replay.into_iter().map(sse_event);
-    let live = BroadcastStream::new(subscription.receiver).filter_map(|received| async move {
-        // A lagging client simply loses events; it can replay them with Last-Event-ID.
-        received.ok().map(sse_event)
-    });
-
-    let body: std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>> = Box::pin(
-        stream::once(async { ready })
-            .chain(stream::iter(replay))
-            .chain(live)
-            .map(Ok),
-    );
-
-    (
-        [(header::CACHE_CONTROL, "no-cache, no-transform")],
-        Sse::new(body).keep_alive(KeepAlive::default()),
-    )
-}
-
-fn sse_event(event: crate::events::Event) -> SseEvent {
-    let data =
-        json!({ "v": 1, "id": event.id, "event": event.event, "at": event.at, "data": event.data });
-    SseEvent::default()
-        .id(event.id.to_string())
-        .event(event.event)
-        .data(data.to_string())
-}
-
-/// `alarm_json/1`: the persisted map plus the next five occurrences.
-fn alarm_json(alarm: &Alarm, now: chrono::DateTime<Utc>) -> Value {
     let occurrences: Vec<Value> = if alarm.enabled {
         alarm
             .next_occurrences(5, now)
             .iter()
-            .map(|at| json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)))
+            .map(|at| json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
             .collect()
     } else {
         Vec::new()
@@ -550,766 +204,451 @@ fn alarm_json(alarm: &Alarm, now: chrono::DateTime<Utc>) -> Value {
     Value::Object(map)
 }
 
-fn health_snapshot(app: &App) -> Value {
-    let now = Utc::now();
-    let clock_quality = app.clock.quality();
-    let next = app
-        .scheduler
-        .next_occurrence(now)
-        .map(|(at, alarm_id)| json!({ "alarm_id": alarm_id, "at": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true) }));
-    let degraded = app.store.degraded();
-
-    json!({
-        "state": if degraded.is_some() { "degraded" } else { "available" },
-        "version": VERSION,
-        "target": TARGET,
-        "now": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "clock": {
-            "now": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "quality": clock_quality,
-        },
-        "uptime_ms": app.started.elapsed().as_millis() as u64,
-        "storage": { "state": if degraded.is_some() { "degraded" } else { "available" }, "reason": degraded },
-        "scheduler": {
-            "state": "running",
-            "next": next,
-            "armed": app.scheduler.is_armed(),
-        },
-        "active_session": app.sessions.active_snapshot(),
-        "audio": app.audio.output_status(),
-        "guide_light": app.sessions.guide_light_status(),
-        "experimental": {
-            "note": "Robine Wake 2 - Phase 2 Autonomous Alarm Clock",
-            "not_implemented": ["hue", "airplay", "bluetooth_audio", "lora", "mcp", "auth", "firmware"]
-        }
-    })
+/// `Settings.list_alarms/0` as `alarm_json/1`.
+pub fn alarms_json(device: &Device) -> Vec<Value> {
+    device.alarms().iter().map(alarm_json).collect()
 }
 
-/// `api_error/2`: `{error: {code, details}}` with the Elixir status mapping.
-fn api_error(error: StoreError) -> Response {
-    let (status, code, details) = match error {
-        StoreError::NotFound => (StatusCode::NOT_FOUND, "not_found", json!("not_found")),
-        StoreError::RevisionConflict => (
-            StatusCode::CONFLICT,
-            "revision_conflict",
-            json!("revision_conflict"),
-        ),
-        StoreError::AlreadyExists => (
-            StatusCode::CONFLICT,
-            "already_exists",
-            json!("already_exists"),
-        ),
-        StoreError::Invalid(errors) => {
-            let details: Map<String, Value> =
-                errors.into_iter().map(|(k, v)| (k, json!(v))).collect();
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation_failed",
-                Value::Object(details),
-            )
-        }
-        StoreError::Io(reason) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            json!(reason),
-        ),
-    };
+/// `Alarm.new/1` then `alarm_json/1`, or the validation error.
+pub fn preview(attrs: &Value) -> Result<Value, Value> {
+    Alarm::new(attrs, Utc::now())
+        .map(|alarm| alarm_json(&alarm))
+        .map_err(|errors| json!({ "code": "validation_failed", "details": errors }))
+}
+
+fn download_json(filename: &str, payload: &Value) -> Response {
     (
-        status,
-        Json(json!({ "error": { "code": code, "details": details } })),
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
+        ],
+        format!("{}\n", serde_json::to_string_pretty(payload).unwrap()),
     )
         .into_response()
 }
 
-async fn mcp_post(
-    State(app): State<Shared>,
-    headers: HeaderMap,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> impl IntoResponse {
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if !crate::mcp::is_origin_allowed(origin) {
-            return (
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "application/json")],
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": {
-                        "code": -32000,
-                        "message": "Origin not allowed"
-                    }
-                })),
-            )
-                .into_response();
+// ----- Plugs -----------------------------------------------------------------
+
+/// `protect_csrf/2`: writes outside the command API and MCP carry the
+/// per-boot token.
+async fn protect_csrf(State(app): State<Shared>, request: Request, next: Next) -> Response {
+    let exempt = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        || matches!(request.uri().path(), "/mcp" | "/api/v1/command");
+    if !exempt {
+        let candidate = request.headers().get_all("x-csrf-token").iter().collect::<Vec<_>>();
+        let valid = candidate.len() == 1
+            && candidate[0].as_bytes().len() == app.csrf_token.len()
+            && constant_time_eq(candidate[0].as_bytes(), app.csrf_token.as_bytes());
+        if !valid {
+            return json(403, json!({ "error": { "code": "csrf_failed" } }));
         }
     }
-
-    let client_ip = extract_client_ip(&headers);
-    if !app.mcp.check_rate_limit(client_ip) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::CONTENT_TYPE, "application/json")],
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {
-                    "code": -32000,
-                    "message": "Rate limit exceeded (120 req/min)"
-                }
-            })),
-        )
-            .into_response();
-    }
-
-    let body = match body {
-        Ok(Json(v)) => v,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                [(header::CONTENT_TYPE, "application/json")],
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": {
-                        "code": -32700,
-                        "message": "Parse error: invalid JSON"
-                    }
-                })),
-            )
-                .into_response();
-        }
-    };
-
-    let protocol_header = headers
-        .get("mcp-protocol-version")
-        .and_then(|v| v.to_str().ok());
-
-    let (status, resp) = app.mcp.handle(&body, protocol_header).await;
-    (status, [(header::CONTENT_TYPE, "application/json")], Json(resp)).into_response()
+    next.run(request).await
 }
 
-async fn mcp_get_not_allowed() -> impl IntoResponse {
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+// ----- Routes ----------------------------------------------------------------
+
+async fn health(State(app): State<Shared>) -> Response {
+    json(200, app.host.health())
+}
+
+async fn command(State(app): State<Shared>, bytes: Bytes) -> Response {
+    let host = app.host.clone();
+    let response = tokio::task::spawn_blocking(move || host.command(&bytes))
+        .await
+        .unwrap_or_else(|_| br#"{"v":1,"id":null,"status":"error","error":{"code":"internal_error"}}"#.to_vec());
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], response).into_response()
+}
+
+async fn events(State(app): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let subscription = app.host.events().subscribe(last_event_id);
+
+    let ready = SseEvent::default().id(subscription.sequence.to_string()).event("ready").data(
+        json!({ "v": 1, "id": subscription.sequence, "event": "ready", "at": null, "data": null }).to_string(),
+    );
+    let replay = subscription.replay.into_iter().map(sse_event);
+    let live = BroadcastStream::new(subscription.receiver)
+        .filter_map(|received| async move { received.ok().map(sse_event) });
+
+    let body: std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>> =
+        Box::pin(stream::once(async { ready }).chain(stream::iter(replay)).chain(live).map(Ok));
+
     (
-        StatusCode::METHOD_NOT_ALLOWED,
         [
-            (header::ALLOW, "POST"),
-            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-cache, no-transform"),
+            (header::CONNECTION, "keep-alive"),
         ],
-        Json(json!({
-            "jsonrpc": "2.0",
-            "id": Value::Null,
-            "error": {
-                "code": -32601,
-                "message": "Method Not Allowed. Use POST /mcp"
-            }
-        })),
+        Sse::new(body).keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(std::time::Duration::from_secs(15))
+                .text("keep-alive"),
+        ),
     )
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> std::net::IpAddr {
-    if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = forwarded.split(',').next() {
-            if let Ok(ip) = first.trim().parse() {
-                return ip;
-            }
-        }
-    }
-    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+fn sse_event(event: crate::events::Event) -> SseEvent {
+    let data = json!({ "v": 1, "id": event.id, "event": event.event, "at": event.at, "data": event.data });
+    SseEvent::default().id(event.id.to_string()).event(event.event).data(data.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::Request;
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
+async fn mcp_get() -> Response {
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], "").into_response()
+}
 
-    fn app() -> Router {
-        let scratch =
-            std::env::temp_dir().join(format!("robine-wake-rs-tests-{}", uuid::Uuid::new_v4()));
-        let data = scratch.join("db.json");
-        let web = scratch.join("no-web");
-        let sounds = Arc::new(Sounds::open(scratch.join("no-sounds")));
-        let store = Arc::new(Store::open(data, |id| {
-            id == "default" || id == "jungle_sunrise"
-        }));
-        let clock = Arc::new(Clock::new());
-        let audio = Arc::new(AudioSink::new());
-        let events = EventStream::new();
-        let sessions = Arc::new(SessionManager::new(
-            audio.clone(),
-            store.clone(),
-            events.clone(),
-        ));
-        let commands = Arc::new(CommandHandler::new(
-            store.clone(),
-            sessions.clone(),
-            clock.clone(),
-            sounds.clone(),
-            audio.clone(),
-            events.clone(),
-        ));
-        let scheduler = Arc::new(Scheduler::new(
-            store.clone(),
-            clock.clone(),
-            sessions.clone(),
-            events.clone(),
-        ));
-        let mcp = Arc::new(crate::mcp::McpHandler::new(
-            store.clone(),
-            sessions.clone(),
-            sounds.clone(),
-            clock.clone(),
-            events.clone(),
-            scheduler.clone(),
-        ));
-
-        let app = Arc::new(App {
-            store,
-            events,
-            sounds,
-            clock,
-            audio,
-            sessions,
-            commands,
-            scheduler,
-            mcp,
-            web_dir: web,
-            started: Instant::now(),
-        });
-        router(app)
+/// `same_origin?/2`: scheme, host and port of the request.
+fn same_origin(headers: &HeaderMap, origin: &str) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    let Some(rest) = origin.strip_prefix("http://") else { return false };
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+        return false;
     }
-
-    async fn call(
-        router: &Router,
-        method: &str,
-        path: &str,
-        body: Option<Value>,
-    ) -> (StatusCode, Value) {
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body.map_or(Body::empty(), |body| Body::from(body.to_string())))
-            .unwrap();
-        let response = router.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let value = if bytes.is_empty() {
-            Value::Null
+    let with_port = |value: &str| {
+        if value.contains(':') {
+            value.to_ascii_lowercase()
         } else {
-            serde_json::from_slice(&bytes).unwrap()
-        };
-        (status, value)
-    }
-
-    #[tokio::test]
-    async fn alarm_crud_follows_the_elixir_contract() {
-        let router = app();
-
-        let (status, health) = call(&router, "GET", "/health", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(health["state"], json!("available"));
-        assert_eq!(health["target"], json!(TARGET));
-
-        let (status, created) = call(
-            &router,
-            "POST",
-            "/api/alarms",
-            Some(json!({ "label": "Semaine", "local_time": "06:50", "days_of_week": ["monday", 3], "sound_id": "jungle_sunrise" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{created}");
-        let alarm = &created["data"];
-        assert_eq!(alarm["days_of_week"], json!([1, 3]));
-        assert_eq!(alarm["next_occurrences"].as_array().unwrap().len(), 5);
-        let id = alarm["id"].as_str().unwrap().to_string();
-
-        let (status, rejected) = call(
-            &router,
-            "POST",
-            "/api/alarms",
-            Some(json!({ "sound_id": "nope" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(rejected["error"]["code"], json!("validation_failed"));
-        assert!(rejected["error"]["details"]["sound_id"].is_string());
-
-        let (status, conflict) = call(
-            &router,
-            "PATCH",
-            &format!("/api/alarms/{id}"),
-            Some(json!({ "label": "X", "revision": 9 })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(conflict["error"]["code"], json!("revision_conflict"));
-
-        let (status, updated) = call(
-            &router,
-            "PATCH",
-            &format!("/api/alarms/{id}"),
-            Some(json!({ "enabled": false, "revision": 1 })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(updated["data"]["revision"], json!(2));
-        assert_eq!(updated["data"]["next_occurrences"], json!([]));
-
-        let (status, listed) = call(&router, "GET", "/api/alarms", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
-
-        let (status, _) = call(
-            &router,
-            "DELETE",
-            &format!("/api/alarms/{id}"),
-            Some(json!({ "revision": 2 })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-
-        let (status, missing) = call(
-            &router,
-            "DELETE",
-            &format!("/api/alarms/{id}"),
-            Some(json!({ "revision": 2 })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(missing["error"]["code"], json!("not_found"));
-
-        let (status, preview) = call(
-            &router,
-            "POST",
-            "/api/alarms/preview",
-            Some(json!({ "local_time": "08:15" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(preview["data"]["local_time"], json!("08:15:00"));
-        let (status, _) = call(&router, "GET", "/api/alarms", None).await;
-        assert_eq!(status, StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn the_event_stream_starts_with_ready_and_replays_history() {
-        let router = app();
-        call(
-            &router,
-            "POST",
-            "/api/alarms",
-            Some(json!({ "label": "A" })),
-        )
-        .await;
-        call(
-            &router,
-            "POST",
-            "/api/alarms",
-            Some(json!({ "label": "B" })),
-        )
-        .await;
-
-        let request = Request::builder()
-            .uri("/api/v1/events")
-            .header("last-event-id", "1")
-            .body(Body::empty())
-            .unwrap();
-        let response = router.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers()[header::CONTENT_TYPE],
-            "text/event-stream"
-        );
-        assert_eq!(
-            response.headers()[header::CACHE_CONTROL],
-            "no-cache, no-transform"
-        );
-
-        let mut body = response.into_body().into_data_stream();
-        let mut received = String::new();
-        while !received.contains("id: 2\nevent: state.changed") {
-            let chunk = body.next().await.expect("stream stays open").unwrap();
-            received.push_str(std::str::from_utf8(&chunk).unwrap());
+            format!("{}:80", value.to_ascii_lowercase())
         }
-        assert!(received.starts_with("id: 2\nevent: ready\ndata: {\"at\":null,\"data\":null,\"event\":\"ready\",\"id\":2,\"v\":1}\n\n"), "{received}");
-        assert!(
-            !received.contains("id: 1\nevent: state.changed"),
-            "event 1 was already seen"
-        );
-    }
+    };
+    with_port(rest) == with_port(host)
+}
 
-    #[tokio::test]
-    async fn clock_confirmation_and_health_exposure() {
-        let router = app();
-
-        let (status, health) = call(&router, "GET", "/health", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(health.get("clock").is_some());
-
-        let (status, confirm) = call(&router, "POST", "/api/time/confirm", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(confirm["status"], json!("ok"));
-        assert_eq!(confirm["clock"]["quality"], json!("trusted"));
-
-        let (status, state) = call(&router, "GET", "/api/state", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(state["clock"]["quality"], json!("trusted"));
-        assert_eq!(state["health"]["clock"]["quality"], json!("trusted"));
-    }
-
-    #[tokio::test]
-    async fn handles_v1_command_envelopes() {
-        let router = app();
-
-        // 1. capabilities.get
-        let env = json!({
-            "v": 1,
-            "id": "cmd-test-1",
-            "op": "capabilities.get",
-            "body": {}
-        });
-        let (status, resp) = call(&router, "POST", "/api/v1/command", Some(env.clone())).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(resp["v"], 1);
-        assert_eq!(resp["id"], "cmd-test-1");
-        assert_eq!(resp["status"], "ok");
-        assert_eq!(resp["body"]["remote_button"], true);
-
-        // 2. Replay with same ID -> exact same cached response (API-002.2)
-        let (status, replay) = call(&router, "POST", "/api/v1/command", Some(env)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(replay["id"], "cmd-test-1");
-        assert_eq!(replay["status"], "ok");
-
-        // 3. state.get
-        let state_env = json!({
-            "v": 1,
-            "id": "cmd-test-2",
-            "op": "state.get",
-            "body": {}
-        });
-        let (status, state_resp) = call(&router, "POST", "/api/v1/command", Some(state_env)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(state_resp["status"], "ok");
-        assert!(state_resp["body"]["alarms"].is_array());
-    }
-
-    #[tokio::test]
-    async fn triggers_snoozes_and_enforces_remote_dismiss_gate() {
-        let router = app();
-
-        // 1. Create alarm
-        let (status, created) = call(
-            &router,
-            "POST",
-            "/api/alarms",
-            Some(json!({
-                "label": "Matin",
-                "local_time": "07:30",
-                "days_of_week": [1, 2, 3, 4, 5],
-                "sound_id": "jungle_sunrise"
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        let id = created["data"]["id"].as_str().unwrap();
-
-        // 2. Trigger alarm session
-        let (status, triggered) =
-            call(&router, "POST", &format!("/api/alarms/{id}/trigger"), None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(triggered["status"], json!("ok"));
-        assert_eq!(triggered["data"]["status"], json!("ringing"));
-
-        // 3. Verify health and state reflect active session
-        let (status, health) = call(&router, "GET", "/health", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(health["active_session"]["status"], json!("ringing"));
-
-        // 4. Try remote dismiss while smartphone_dismiss is disabled (ALM-002.7)
-        let (status, dismiss_err) = call(&router, "POST", "/api/session/dismiss", None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(
-            dismiss_err["error"]["code"],
-            json!("smartphone_dismiss_disabled")
-        );
-
-        // 5. Snooze session
-        let (status, snoozed) = call(&router, "POST", "/api/session/snooze", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(snoozed["data"]["status"], json!("snoozed"));
-        assert_eq!(snoozed["data"]["snooze_count"], 1);
-
-        // 6. Enable smartphone dismiss for future sessions
-        let (status, setting_resp) = call(
-            &router,
-            "PATCH",
-            "/api/settings/smartphone-dismiss",
-            Some(json!({ "enabled": true })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(setting_resp["enabled"], true);
-    }
-
-    #[tokio::test]
-    async fn breathing_endpoints_return_capability_unavailable() {
-        let router = app();
-
-        for path in [
-            "/api/breathing/start",
-            "/api/breathing/volume",
-            "/api/breathing/stop",
-        ] {
-            let (status, body) = call(&router, "POST", path, Some(json!({}))).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(body["error"]["code"], json!("capability_unavailable"));
+async fn mcp_post(
+    State(app): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    // validate_mcp_origin/2
+    let origins: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
+    match origins.as_slice() {
+        [] => {}
+        [origin] => {
+            let origin = origin.to_str().unwrap_or_default();
+            if !same_origin(&headers, origin) && !app.mcp_allowed_origins.iter().any(|allowed| allowed == origin) {
+                return json(403, json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32_000, "message": "Origin not allowed" } }));
+            }
         }
+        _ => return (StatusCode::BAD_REQUEST, "Invalid Origin header").into_response(),
     }
-
-    #[tokio::test]
-    async fn nap_endpoints_start_and_cancel_nap() {
-        let router = app();
-
-        // 1. Start nap
-        let (status, resp) = call(
-            &router,
-            "POST",
-            "/api/nap/start",
-            Some(json!({ "duration_minutes": 15 })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(resp["data"]["id"], json!("nap"));
-        assert_eq!(resp["data"]["label"], json!("Sieste"));
-        assert_eq!(resp["data"]["prewake_seconds"], json!(120));
-
-        // 2. Check state includes nap
-        let (status, state) = call(&router, "GET", "/api/state", None).await;
-        assert_eq!(status, StatusCode::OK);
-        let alarms = state["alarms"].as_array().unwrap();
-        assert!(alarms.iter().any(|a| a["id"] == "nap"));
-
-        // 3. Cancel nap
-        let (status, cancel_resp) = call(&router, "POST", "/api/nap/cancel", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(cancel_resp["cancelled"], true);
-
-        // 4. Verify nap is gone
-        let (status, state2) = call(&router, "GET", "/api/state", None).await;
-        assert_eq!(status, StatusCode::OK);
-        let alarms2 = state2["alarms"].as_array().unwrap();
-        assert!(!alarms2.iter().any(|a| a["id"] == "nap"));
+    let message: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    // rate_limit_mcp/2
+    if !app.mcp_limiter.allow(peer.ip()) {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let mut response = json(429, json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32_000, "message": "MCP request rate limit exceeded" } }));
+        response.headers_mut().insert(header::RETRY_AFTER, "60".parse().unwrap());
+        return response;
     }
-
-    #[tokio::test]
-    async fn factory_reset_endpoint_wipes_device_state() {
-        let router = app();
-
-        // Create an alarm first
-        let (status, _) = call(
-            &router,
-            "POST",
-            "/api/alarms",
-            Some(json!({ "label": "Morning", "local_time": "07:00", "days_of_week": [1, 2, 3] })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-
-        // Confirmation required
-        let (status, err) = call(
-            &router,
-            "POST",
-            "/api/factory-reset",
-            Some(json!({ "confirmation": "wrong" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(err["error"]["code"], json!("invalid_confirmation"));
-
-        // Valid confirmation resets
-        let (status, ok_resp) = call(
-            &router,
-            "POST",
-            "/api/factory-reset",
-            Some(json!({ "confirmation": "RESET" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(ok_resp["state"], json!("factory_reset"));
-
-        let (status, state) = call(&router, "GET", "/api/state", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(state["alarms"], json!([]));
+    let content_type = headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default();
+    if content_type.split(';').next().unwrap_or_default().trim() != "application/json" {
+        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "MCP requests must use application/json").into_response();
     }
-
-    #[tokio::test]
-    async fn sound_upload_validates_and_registers_sound() {
-        use base64::prelude::*;
-        use sha2::{Digest, Sha256};
-
-        let router = app();
-        let wav = crate::sounds::create_test_wav(44100, 1, 0.5, 440.0);
-        let b64 = BASE64_STANDARD.encode(&wav);
-
-        let mut hasher = Sha256::new();
-        hasher.update(&wav);
-        let digest = hex::encode(hasher.finalize());
-
-        // 1. Upload valid sound
-        let (status, resp) = call(
-            &router,
-            "POST",
-            "/api/sounds",
-            Some(json!({
-                "id": "my_chime",
-                "data_base64": b64,
-                "sha256": digest,
-            })),
+    let accepted: Vec<String> = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|value| value.split(';').next().unwrap_or_default().trim().to_string())
+        .collect();
+    if !accepted.iter().any(|value| value == "application/json")
+        || !accepted.iter().any(|value| value == "text/event-stream")
+    {
+        return (
+            StatusCode::NOT_ACCEPTABLE,
+            [(header::ACCEPT, "application/json, text/event-stream")],
+            "MCP clients must accept application/json and text/event-stream",
         )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{resp}");
-        assert_eq!(resp["data"]["id"], json!("my_chime"));
+            .into_response();
+    }
+    if serde_json::from_slice::<Value>(&bytes).is_err() {
+        return (StatusCode::BAD_REQUEST, "Malformed JSON").into_response();
+    }
+    let protocol = headers.get("mcp-protocol-version").and_then(|value| value.to_str().ok()).map(String::from);
+    let host = app.host.clone();
+    let reply = tokio::task::spawn_blocking(move || mcp::handle(&host, &message, protocol.as_deref()))
+        .await
+        .unwrap_or(Reply::Response(500, json!({})));
+    match reply {
+        Reply::Accepted(status) => StatusCode::from_u16(status).unwrap().into_response(),
+        Reply::Response(status, payload) => json(status, payload),
+    }
+}
 
-        // 2. Listed in sounds endpoint
-        let (status, list_resp) = call(&router, "GET", "/api/sounds", None).await;
-        assert_eq!(status, StatusCode::OK);
-        let sounds = list_resp["data"].as_array().unwrap();
-        assert!(sounds.iter().any(|s| s["id"] == "my_chime"));
-
-        // 3. Reject invalid digest
-        let (status, err) = call(
-            &router,
-            "POST",
-            "/api/sounds",
-            Some(json!({
-                "id": "bad_digest",
-                "data_base64": b64,
-                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-            })),
+async fn web_index(State(app): State<Shared>) -> Response {
+    match tokio::fs::read(app.web_dir.join("index.html")).await {
+        Ok(contents) => (
+            [(header::CONTENT_TYPE, "text/html"), (header::CACHE_CONTROL, "no-cache")],
+            contents,
         )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(err["error"]["code"], json!("invalid_size_or_digest"));
+            .into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "Expo web bundle is not available").into_response(),
     }
+}
 
-    #[tokio::test]
-    async fn export_and_diagnostics_endpoints_return_sanitized_json() {
-        let router = app();
+async fn legacy(State(app): State<Shared>) -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        LEGACY_PAGE.replace("{{CSRF_TOKEN}}", &app.csrf_token),
+    )
+        .into_response()
+}
 
-        // 1. GET /api/export
-        let (status, export) = call(&router, "GET", "/api/export", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(export["format"], json!("robine-wake-configuration"));
-        assert!(export["alarms"].is_array());
-        assert_eq!(export["smartphone_dismiss_enabled"], json!(false));
-        // Must contain NO secret fields (DAT-002.1)
-        assert!(export.get("secret").is_none());
-        assert!(export.get("buttons").is_none());
+async fn state(State(app): State<Shared>) -> Response {
+    let (alarms, sessions, active_session, smartphone, remote_button) = app.host.with_device(|device, _| {
+        (
+            alarms_json(device),
+            device.recent_sessions(20),
+            device.active_session(),
+            device.smartphone_dismiss(),
+            device.remote_button_status(&robine_api::Context {
+                now: Utc::now(),
+                monotonic_ms: app.host.monotonic_ms(),
+                clock_trusted: app.host.clock_trusted(),
+                ipv4: None,
+            }),
+        )
+    });
+    json(
+        200,
+        json!({
+            "health": app.host.health(),
+            "alarms": alarms,
+            "sessions": sessions,
+            "active_session": active_session,
+            "smartphone_dismiss": smartphone,
+            "breathing": { "active": false },
+            "remote_button": remote_button,
+            "lora": { "state": "disabled", "frequency_hz": null },
+            "night_radio": app.host.night_radio_status(),
+        }),
+    )
+}
 
-        // 2. GET /api/diagnostics
-        let (status, diag) = call(&router, "GET", "/api/diagnostics", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(diag["format"], json!("robine-wake-diagnostics"));
-        assert!(diag["manifest"].is_array());
-        assert!(diag["files"]["health.json"].is_object());
-        assert!(diag["files"]["configuration.json"].is_object());
-        assert!(diag["files"]["recent_sessions.json"].is_array());
+async fn breathing() -> Response {
+    api_error_code("capability_unavailable")
+}
+
+async fn list_alarms(State(app): State<Shared>) -> Response {
+    json(200, json!({ "data": app.host.with_device(|device, _| alarms_json(device)) }))
+}
+
+async fn list_sounds(State(app): State<Shared>) -> Response {
+    json(200, json!({ "data": app.host.sounds().list() }))
+}
+
+async fn import_sound(State(app): State<Shared>, bytes: Bytes) -> Response {
+    let body = match body_params(&bytes) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    match app.host.sounds().import_base64(&text("id"), &text("data_base64"), &text("sha256")) {
+        Ok(metadata) => {
+            app.host.sounds_changed();
+            json(201, json!({ "data": metadata }))
+        }
+        Err(error) => api_error_code(error.code()),
     }
+}
 
-    #[tokio::test]
-    async fn mcp_http_endpoint_conforms_to_api_003() {
-        let router = app();
+/// `Settings.export_configuration/0`.
+fn configuration(app: &Shared) -> Value {
+    let (alarms, smartphone) = app.host.with_device(|device, _| {
+        let mut alarms: Vec<Alarm> = device.alarms().to_vec();
+        alarms.sort_by(|a, b| a.local_time.cmp(&b.local_time).then(a.id.cmp(&b.id)));
+        let alarms: Vec<Value> = alarms.iter().map(|alarm| Value::Object(alarm.to_map())).collect();
+        (alarms, device.smartphone_dismiss()["enabled"].clone())
+    });
+    let night_radio = app.host.night_radio_status();
+    json!({
+        "format": "robine-wake-configuration",
+        "format_version": 1,
+        "exported_at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        "alarms": alarms,
+        "detection_profile": null,
+        "smartphone_dismiss_enabled": smartphone,
+        "night_radio": {
+            "enabled": night_radio["enabled"],
+            "start": night_radio["start"],
+            "end": night_radio["end"],
+            "timezone": night_radio["timezone"],
+        },
+    })
+}
 
-        // 1. GET /mcp -> 405 Method Not Allowed with Allow: POST (API-003)
-        let req_get = Request::builder()
-            .method("GET")
-            .uri("/mcp")
-            .body(Body::empty())
-            .unwrap();
-        let resp_get = router.clone().oneshot(req_get).await.unwrap();
-        assert_eq!(resp_get.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(resp_get.headers().get(header::ALLOW).unwrap(), "POST");
+async fn export(State(app): State<Shared>) -> Response {
+    download_json("robine-wake-configuration.json", &configuration(&app))
+}
 
-        // 2. POST /mcp with unauthorized Origin -> 403 Forbidden (API-003.3)
-        let evil_req = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::ORIGIN, "https://malicious-website.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "ping"
-            }).to_string()))
-            .unwrap();
-        let evil_resp = router.clone().oneshot(evil_req).await.unwrap();
-        assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
+/// `Diagnostics.build/0`.
+async fn diagnostics(State(app): State<Shared>) -> Response {
+    let sessions = app.host.with_device(|device, _| device.recent_sessions(100));
+    let files = json!({
+        "configuration.json": configuration(&app),
+        "health.json": app.host.health(),
+        "metrics.json": {},
+        "recent_events.json": [],
+        "recent_sessions.json": sessions,
+    });
+    let mut manifest: Vec<Value> = files
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, value)| {
+            let encoded = serde_json::to_vec(value).unwrap();
+            json!({ "name": name, "bytes": encoded.len(), "sha256": hex::encode(sha2::Sha256::digest(&encoded)) })
+        })
+        .collect();
+    manifest.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    download_json(
+        "robine-wake-diagnostics.json",
+        &json!({
+            "format": "robine-wake-diagnostics",
+            "format_version": 1,
+            "generated_at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            "manifest": manifest,
+            "files": files,
+        }),
+    )
+}
 
-        // 3. POST /mcp initialize with allowed Origin (http://localhost:4000)
-        let init_req = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::ORIGIN, "http://localhost:4000")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({
-                "jsonrpc": "2.0",
-                "id": "init-1",
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18"
-                }
-            }).to_string()))
-            .unwrap();
-        let init_resp = router.clone().oneshot(init_req).await.unwrap();
-        assert_eq!(init_resp.status(), StatusCode::OK);
-        let bytes = init_resp.into_body().collect().await.unwrap().to_bytes();
-        let init_json: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(init_json["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(init_json["result"]["serverInfo"]["name"], "robine-wake");
+macro_rules! body {
+    ($bytes:expr) => {
+        match body_params(&$bytes) {
+            Ok(body) => body,
+            Err(response) => return response,
+        }
+    };
+}
 
-        // 4. POST /mcp tools/list
-        let list_req = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::ORIGIN, "http://robine-wake.local")
-            .header("mcp-protocol-version", "2025-06-18")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list"
-            }).to_string()))
-            .unwrap();
-        let list_resp = router.clone().oneshot(list_req).await.unwrap();
-        assert_eq!(list_resp.status(), StatusCode::OK);
-        let bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
-        let list_json: Value = serde_json::from_slice(&bytes).unwrap();
-        let tools = list_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+async fn preview_alarm(bytes: Bytes) -> Response {
+    let body = body!(bytes);
+    match preview(&body) {
+        Ok(alarm) => json(200, json!({ "data": alarm })),
+        Err(error) => api_error(error),
+    }
+}
 
-        // 5. POST /mcp tools/call get_state
-        let call_req = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "get_state"
-                }
-            }).to_string()))
-            .unwrap();
-        let call_resp = router.clone().oneshot(call_req).await.unwrap();
-        assert_eq!(call_resp.status(), StatusCode::OK);
-        let bytes = call_resp.into_body().collect().await.unwrap().to_bytes();
-        let call_json: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(call_json["result"]["isError"], false);
-        assert!(call_json["result"]["structuredContent"]["alarms"].is_array());
+async fn create_alarm(State(app): State<Shared>, bytes: Bytes) -> Response {
+    let body = body!(bytes);
+    match call(&app, "alarm.create", body).await {
+        Ok(alarm) => json(201, json!({ "data": alarm })),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn update_alarm(State(app): State<Shared>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    let body = body!(bytes);
+    match call(&app, "alarm.update", json!({ "alarm_id": id, "alarm": body })).await {
+        Ok(alarm) => json(200, json!({ "data": alarm })),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn delete_alarm(State(app): State<Shared>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    let body = body!(bytes);
+    match call(&app, "alarm.delete", json!({ "alarm_id": id, "revision": body["revision"] })).await {
+        Ok(_) => no_content(),
+        // Settings.delete_alarm/2 with a missing revision is a conflict.
+        Err(error) if error["code"] == "invalid_body" => api_error_code("revision_conflict"),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn trigger_alarm(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    match call(&app, "alarm.trigger", json!({ "alarm_id": id })).await {
+        Ok(_) => json(202, json!({ "state": "starting" })),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn trigger_strong(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    match call(&app, "alarm.trigger_strong", json!({ "alarm_id": id })).await {
+        Ok(_) => json(202, json!({ "state": "starting", "phase": "strong" })),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn snooze(State(app): State<Shared>) -> Response {
+    match call(&app, "session.snooze", json!({})).await {
+        Ok(session) => json(200, json!({ "data": session })),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn dismiss(State(app): State<Shared>) -> Response {
+    match call(&app, "session.dismiss", json!({})).await {
+        Ok(session) => json(200, json!({ "data": session })),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn smartphone_dismiss(State(app): State<Shared>, bytes: Bytes) -> Response {
+    let body = body!(bytes);
+    match call(&app, "settings.smartphone_dismiss.set", json!({ "enabled": body["enabled"] })).await {
+        Ok(result) => json(200, json!({ "data": { "enabled": result["enabled"], "locked": false } })),
+        Err(error) if error["code"] == "invalid_body" => {
+            json(422, json!({ "error": { "code": "validation_failed", "details": { "enabled": "must be a boolean" } } }))
+        }
+        Err(error) => api_error(error),
+    }
+}
+
+async fn night_radio(State(app): State<Shared>, bytes: Bytes) -> Response {
+    let body = body!(bytes);
+    match call(&app, "settings.night_radio.set", body).await {
+        Ok(_) => json(200, json!({ "data": app.host.night_radio_status() })),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn confirm_time(State(app): State<Shared>) -> Response {
+    let _ = call(&app, "clock.confirm", json!({})).await;
+    json(200, json!({ "data": app.host.health()["clock"] }))
+}
+
+async fn begin_pairing(State(app): State<Shared>, bytes: Bytes) -> Response {
+    let body = body!(bytes);
+    let duration = match &body["duration_seconds"] {
+        Value::Null => json!(120),
+        other => other.clone(),
+    };
+    match call(&app, "remote_button.pairing.begin", json!({ "duration_seconds": duration })).await {
+        Ok(status) => json(200, json!({ "data": status })),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn remove_button(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    match call(&app, "remote_button.remove", json!({ "button_id": id })).await {
+        Ok(_) => no_content(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn erase_history(State(app): State<Shared>) -> Response {
+    match call(&app, "history.erase", json!({})).await {
+        Ok(_) => no_content(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn factory_reset(State(app): State<Shared>, bytes: Bytes) -> Response {
+    let body = body!(bytes);
+    if body["confirmation"] != "RESET" {
+        return json(422, json!({ "error": { "code": "confirmation_required" } }));
+    }
+    match call(&app, "device.factory_reset", json!({ "confirmation": "RESET" })).await {
+        Ok(_) => json(200, json!({ "state": "factory_reset", "next": "/" })),
+        Err(error) => api_error(error),
     }
 }

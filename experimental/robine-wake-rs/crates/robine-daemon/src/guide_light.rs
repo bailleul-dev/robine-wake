@@ -42,7 +42,7 @@ pub type Opener = Box<dyn FnMut() -> io::Result<Box<dyn Link>> + Send>;
 struct Request {
     op: String,
     body: Value,
-    reply: Option<tokio::sync::oneshot::Sender<Result<Value, String>>>,
+    reply: Option<mpsc::Sender<Result<Value, String>>>,
 }
 
 #[derive(Default)]
@@ -100,19 +100,30 @@ impl GuideLight {
         });
     }
 
-    /// Sends a request and waits for the ESP32's answer body.
-    pub async fn request(&self, op: &str, body: Value) -> Result<Value, String> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    /// Sends a request and waits for the ESP32's answer body
+    /// (`GenServer.call` with a 5 s timeout).
+    pub fn request_blocking(&self, op: &str, body: Value) -> Result<Value, String> {
+        let (tx, rx) = mpsc::channel();
         self.send(Request {
             op: op.into(),
             body,
             reply: Some(tx),
         });
-        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("light_unavailable".into()),
-            Err(_) => Err("light_timeout".into()),
+        match rx.recv_timeout(CALL_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("light_unavailable".into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err("light_timeout".into()),
         }
+    }
+
+    /// [`GuideLight::request_blocking`] off the async runtime.
+    #[allow(dead_code)]
+    pub async fn request(self: &Arc<Self>, op: &str, body: Value) -> Result<Value, String> {
+        let light = self.clone();
+        let op = op.to_string();
+        tokio::task::spawn_blocking(move || light.request_blocking(&op, body))
+            .await
+            .unwrap_or_else(|_| Err("light_unavailable".into()))
     }
 
     pub fn status(&self) -> Value {
@@ -159,7 +170,7 @@ fn worker(requests: mpsc::Receiver<Request>, mut opener: Opener, status: Arc<Mut
                 Ok(body)
             }
             // A rejected request is the caller's mistake: the link stays up.
-            Err(Failure::Rejected(code)) => Err(code),
+            Err(Failure::Rejected(code)) => Err(format!("rejected:{code}")),
             Err(Failure::Link(reason)) => {
                 let mut status = status.lock().unwrap();
                 if status.last_error.is_none() {
@@ -429,7 +440,7 @@ mod tests {
         let (light, sent) = fake_light(0);
         assert_eq!(
             light.request("bad", json!({})).await.unwrap_err(),
-            "validation_failed"
+            "rejected:validation_failed"
         );
         light.start_program(json!({ "program": "dawn", "duration_ms": 600_000 }));
         light.start_program(json!({ "program": "off" }));

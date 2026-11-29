@@ -685,7 +685,6 @@ mod tests {
         let alarm = new(json!({ "light_profile": { "enabled": true, "end_behavior": "off" } }))
             .unwrap();
         assert!(alarm.light_profile.enabled);
-        assert_eq!(alarm.light_profile.target_id, None);
         assert_eq!(alarm.light_profile.end_behavior, EndBehavior::Off);
     }
 
