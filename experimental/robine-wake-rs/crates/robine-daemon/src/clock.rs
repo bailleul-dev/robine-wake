@@ -110,9 +110,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_quality_transitions_on_confirmation() {
-        let clock = Clock::new();
+    fn a_device_clock_waits_for_confirmation_then_stays_trusted() {
+        let clock = Clock::new(false, false);
+        assert_eq!(clock.status()["reason"], "confirmation_required");
+        assert!(!clock.poll_ntp(), "auto_confirm_ntp is off");
         clock.confirm();
-        assert_eq!(clock.quality(), ClockQuality::Trusted);
+        assert!(clock.trusted());
+        assert_eq!(clock.status()["source"], "user_confirmed");
+        assert!(clock.status()["confirmed_at"].is_string());
+
+        let host = Clock::new(true, false);
+        assert_eq!(host.status()["source"], "configured");
     }
 }
