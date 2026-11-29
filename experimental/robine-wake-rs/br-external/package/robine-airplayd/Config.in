@@ -1,0 +1,14 @@
+config BR2_PACKAGE_ROBINE_AIRPLAYD
+	bool "robine-airplayd"
+	depends on BR2_PACKAGE_ROBINE_WAKE # its distribution directory
+	select BR2_PACKAGE_ALSA_UTILS
+	select BR2_PACKAGE_ALSA_UTILS_APLAY # its ALSA output
+	help
+	  The project's AirPlay 2 receiver (crates/robine-airplayd),
+	  supervised by the robine-wake daemon through its stdin/stdout
+	  JSON-lines protocol, as RobineWake.AirPlay does in v1.
+
+	  Like the daemon, it is a static musl binary built outside
+	  Buildroot by the top-level Makefile (`make dist`); this package
+	  installs bin/robine-airplayd from the robine-wake distribution
+	  directory.

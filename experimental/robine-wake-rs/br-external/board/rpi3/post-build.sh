@@ -47,6 +47,21 @@ else
 fi
 chmod 0755 "$TARGET_DIR/usr/sbin/robine-leds"
 
+# Bluetooth audio (v1 nerves_system_rpi3/rootfs_overlay/var/lib): pairing
+# keys persist on /data, the D-Bus machine id lives in /tmp.
+mkdir -p "$TARGET_DIR/var/lib"
+rm -rf "$TARGET_DIR/var/lib/bluetooth" "$TARGET_DIR/var/lib/dbus"
+ln -sfn /data/bluetooth "$TARGET_DIR/var/lib/bluetooth"
+ln -sfn /tmp/dbus "$TARGET_DIR/var/lib/dbus"
+# bluez-alsa 5 renamed its tools; drop leftovers of an incremental build
+# that once had Buildroot's 4.x package (as v1's post-build.sh).
+if [ -x "$TARGET_DIR/usr/bin/bluealsad" ]; then
+	rm -f "$TARGET_DIR/usr/bin/bluealsa" "$TARGET_DIR/usr/bin/bluealsa-cli" \
+		"$TARGET_DIR/usr/bin/a2dpconf" \
+		"$TARGET_DIR/etc/dbus-1/system.d/bluealsa.conf" \
+		"$TARGET_DIR/usr/share/dbus-1/system.d/bluealsa.conf"
+fi
+
 mkdir -p "$TARGET_DIR/usr/share/fwup"
 ROBINE_BOARD_DIR=$BOARD_DIR ROBINE_FW_VERSION=${ROBINE_FW_VERSION:-0.0.0-dev} \
 	"$FWUP" -c -f "$BOARD_DIR/fwup-ops.conf" -o "$TARGET_DIR/usr/share/fwup/ops.fw"

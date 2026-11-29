@@ -20,6 +20,9 @@ pub struct Inputs {
     pub guide_light: Option<Value>,
     pub metrics: Value,
     pub authentication: Value,
+    /// `AirPlay.status/0` and `BluetoothAudio.status/0`, when running.
+    pub airplay: Option<Value>,
+    pub bluetooth_audio: Option<Value>,
 }
 
 /// `ClockQuality.status/0`.
@@ -164,8 +167,10 @@ pub fn snapshot(inputs: Inputs) -> Value {
             "armed": inputs.clock_trusted,
         },
         "audio": audio,
-        "airplay": { "state": "unavailable", "reason": "not_started" },
-        "bluetooth_audio": { "state": "unavailable", "reason": "not_started" },
+        "airplay": inputs.airplay.unwrap_or_else(|| json!({ "state": "unavailable", "reason": "not_started" })),
+        "bluetooth_audio": inputs
+            .bluetooth_audio
+            .unwrap_or_else(|| json!({ "state": "unavailable", "reason": "not_started" })),
         "camera": { "state": "disabled", "enabled": false },
         "guide_light": inputs.guide_light,
         "storage": { "state": if storage_degraded { "degraded" } else { "available" } },

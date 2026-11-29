@@ -1,2 +1,4 @@
+source "$BR2_EXTERNAL_ROBINE_PATH/package/bluez-alsa5/Config.in"
+source "$BR2_EXTERNAL_ROBINE_PATH/package/robine-airplayd/Config.in"
 source "$BR2_EXTERNAL_ROBINE_PATH/package/robine-fwup/Config.in"
 source "$BR2_EXTERNAL_ROBINE_PATH/package/robine-wake/Config.in"

@@ -49,9 +49,13 @@ rpi0. Pour rpi3, il faut construire avec `DEV=1`.
 L'image rpi3 est une image de release : sans mode développement, et signée
 avec la clé de release de la v1 pour que le Pi fasse confiance à une seule clé.
 Elle fait sonner le haut-parleur du HAT (HiFiBerry DAC+, `mpg123` / `aplay`,
-volume par `amixer` comme la v1) et pilote la lumière guide sur l'UART du
-connecteur GPIO (`/dev/ttyAMA0`, Bluetooth coupé). AirPlay, l'audio Bluetooth
-et la LoRa ne sont pas encore gérés.
+volume par `amixer` comme la v1) et pilote la lumière guide sur la mini UART
+du connecteur GPIO (`/dev/ttyS0`, `core_freq=250`), le Bluetooth gardant la
+PL011 comme en v1. Le démon supervise les deux récepteurs musicaux de la v1 :
+AirPlay 2 (`robine-airplayd`, `air_play.rs`) et le récepteur A2DP Bluetooth
+(D-Bus, BlueZ, BlueALSA et un agent d'appairage qui accepte tout,
+`bluetooth_audio.rs`). Le réveil leur prend toujours le haut-parleur : un
+récepteur qui ne libère pas ALSA en 1 s est tué.
 
 Variables lues dans le `.env` à la racine du dépôt, comme pour la v1 :
 
@@ -127,6 +131,7 @@ crates/robine-daemon/   démon Rust complet (HTTP, SSE, MCP, mDNS, audio ALSA, l
 crates/robine-api/      protocole de commandes v1 de l'app (no_std), partagé par les firmwares
 crates/robine-airplay/  récepteur AirPlay 2 audio (no_std, sans E/S)
 crates/robine-airplay-bench/  banc d'essai AirPlay sur PC (développement)
+crates/robine-airplayd/ récepteur AirPlay 2 du Pi, supervisé par le démon (paquet Buildroot robine-airplayd)
 firmware/esp32/         firmware ESP32 sans OS (hors workspace, chaîne Xtensa)
 br-external/            arbre BR2_EXTERNAL : defconfigs, cartes, paquets
 doc/specs/              spécifications et comparatif v1/v2

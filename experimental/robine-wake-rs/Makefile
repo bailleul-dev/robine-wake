@@ -64,7 +64,7 @@ image: dist $(OUT)/.config
 	sed -i '/BR2_PACKAGE_ROBINE_WAKE_DEV_MODE/d' $(OUT)/.config
 	$(if $(filter 1,$(DEV)),echo 'BR2_PACKAGE_ROBINE_WAKE_DEV_MODE=y' >> $(OUT)/.config)
 	$(BR_MAKE) olddefconfig
-	$(BR_MAKE) robine-wake-dirclean
+	$(BR_MAKE) robine-wake-dirclean robine-airplayd-dirclean
 	$(WITH_ENV) $(BR_MAKE)
 	@ls -l $(OUT)/images
 
@@ -88,8 +88,9 @@ menuconfig: $(OUT)/.config
 savedefconfig: $(OUT)/.config
 	$(BR_MAKE) savedefconfig BR2_DEFCONFIG=$(TOP)/br-external/configs/robine_$(BOARD)_defconfig
 
+# The daemon and the AirPlay 2 receiver it supervises (robine-airplayd).
 daemon:
-	cargo build --release --locked --target $(RUST_TARGET) -p robine-daemon
+	cargo build --release --locked --target $(RUST_TARGET) -p robine-daemon -p robine-airplayd
 
 # Staging directory installed by the robine-wake Buildroot package.
 dist: daemon
@@ -97,6 +98,7 @@ dist: daemon
 	mkdir -p $(DIST)/bin
 	cp $(DAEMON) $(DIST)/bin/robine-wake
 	cp $(dir $(DAEMON))robine-reboot $(DIST)/bin/robine-reboot
+	cp $(dir $(DAEMON))robine-airplayd $(DIST)/bin/robine-airplayd
 	cp -a ../../priv/web $(DIST)/web
 	[ ! -d ../../priv/sounds ] || cp -a ../../priv/sounds $(DIST)/sounds
 	$(if $(AUTHORIZED_KEYS),cat $(AUTHORIZED_KEYS) > $(DIST)/authorized_keys)

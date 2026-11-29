@@ -2,37 +2,35 @@
 //!
 //! Provides an in-memory testable AudioPort implementation that tracks audio commands,
 //! gain changes, verifies session ownership (AUD-001.1), and arbitrates output
-//! by preempting external music receivers (AirPlay, Bluetooth) before alarm playback (AUD-001, AUD-002.2, AUD-003.2).
+//! by suspending the music receivers (AirPlay, Bluetooth) before alarm playback
+//! and resuming them afterwards, as `RobineWake.Audio` does (AUD-001, AUD-002.2, AUD-003.2).
 
 use robine_ports::AudioPort;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub const SERVICES_TO_PREEMPT: &[&str] = &["shairport-sync", "bluealsa-aplay"];
-pub const PREEMPTION_TIMEOUT: Duration = Duration::from_millis(500);
+/// A music receiver (`RobineWake.AirPlay`, `RobineWake.BluetoothAudio`):
+/// it releases ALSA on `suspend` before wake audio opens it, within a second
+/// (a receiver that does not is killed), and takes it back on `resume`.
+pub trait MusicReceiver: Send + Sync {
+    /// Its `Health.snapshot/0` entry (`airplay`, `bluetooth_audio`).
+    fn key(&self) -> &'static str;
+    fn suspend(&self);
+    fn resume(&self);
+    fn status(&self) -> serde_json::Value;
+}
 
-#[derive(Debug)]
+/// `Audio.suspend_music_receivers/0` and `resume_music_receivers/1`.
 pub struct AudioArbitrator {
-    service_dir: PathBuf,
+    receivers: Vec<Arc<dyn MusicReceiver>>,
     is_preempted: AtomicBool,
 }
 
 impl AudioArbitrator {
-    pub fn new(service_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            service_dir: service_dir.into(),
-            is_preempted: AtomicBool::new(false),
-        }
-    }
-
-    pub fn airplay_available(&self) -> bool {
-        self.service_dir.join("shairport-sync").exists()
-    }
-
-    pub fn bluetooth_available(&self) -> bool {
-        self.service_dir.join("bluealsa-aplay").exists()
+    pub fn new(receivers: Vec<Arc<dyn MusicReceiver>>) -> Self {
+        Self { receivers, is_preempted: AtomicBool::new(false) }
     }
 
     #[allow(dead_code)]
@@ -40,54 +38,37 @@ impl AudioArbitrator {
         self.is_preempted.load(Ordering::SeqCst)
     }
 
-    /// Suspend external receivers (shairport-sync, bluealsa-aplay) before alarm playback (AUD-001, AUD-002.2, AUD-003.2).
-    /// Timeout is capped at 500 ms so that a slow or wedged receiver never delays the alarm (AUD-001.3).
+    /// Each receiver releases ALSA in turn (AirPlay, then Bluetooth). A
+    /// failing receiver is logged and skipped: it must never stop the alarm.
     pub async fn preempt(&self) {
         if self.is_preempted.swap(true, Ordering::SeqCst) {
             return;
         }
-
-        for svc in SERVICES_TO_PREEMPT {
-            let svc_path = self.service_dir.join(svc);
-            if svc_path.exists() {
-                let cmd = tokio::process::Command::new("sv")
-                    .arg("-w")
-                    .arg("1")
-                    .arg("down")
-                    .arg(&svc_path)
-                    .output();
-                match tokio::time::timeout(PREEMPTION_TIMEOUT, cmd).await {
-                    Ok(Ok(output)) if !output.status.success() => {
-                        eprintln!("warning: sv down {} returned {:?}", svc, output.status);
-                    }
-                    Ok(Err(e)) => {
-                        eprintln!("warning: failed to invoke sv down {}: {}", svc, e);
-                    }
-                    Err(_) => {
-                        eprintln!("warning: sv down {} timed out after 500ms (AUD-001.3)", svc);
-                    }
-                    _ => {}
-                }
+        for receiver in &self.receivers {
+            let receiver = receiver.clone();
+            let key = receiver.key();
+            if let Err(error) = tokio::task::spawn_blocking(move || receiver.suspend()).await {
+                eprintln!("audio: {key} suspend failed: {error}");
             }
         }
     }
 
-    /// Restore external music receivers after the alarm session finishes (AUD-001, AUD-002.2, AUD-003.2).
+    /// The receivers take the speaker back once the wake session released it.
     pub async fn restore(&self) {
         if !self.is_preempted.swap(false, Ordering::SeqCst) {
             return;
         }
-
-        for svc in SERVICES_TO_PREEMPT {
-            let svc_path = self.service_dir.join(svc);
-            if svc_path.exists() {
-                let _ = tokio::process::Command::new("sv")
-                    .arg("up")
-                    .arg(&svc_path)
-                    .output()
-                    .await;
+        for receiver in &self.receivers {
+            let receiver = receiver.clone();
+            let key = receiver.key();
+            if let Err(error) = tokio::task::spawn_blocking(move || receiver.resume()).await {
+                eprintln!("audio: {key} resume failed: {error}");
             }
         }
+    }
+
+    pub fn receiver_status(&self, key: &str) -> Option<serde_json::Value> {
+        self.receivers.iter().find(|receiver| receiver.key() == key).map(|receiver| receiver.status())
     }
 }
 
@@ -107,42 +88,6 @@ pub fn select_alsa_card_config(asound_cards: &str) -> (&'static str, &'static st
     } else {
         ("plughw:CARD=Amp2,DEV=0", "Digital")
     }
-}
-
-/// Returns the `shairport-sync` interpolation mode for a target architecture (AUD-002, PLT-005).
-/// Single-core 32-bit ARMv6 (`arm` / Pi Zero 1 W) uses `"basic"` (~15% CPU),
-/// while multi-core 64-bit targets (`aarch64` / Pi 3, Pi Zero 2 W) use `"soxr"`.
-pub fn select_shairport_interpolation(target_arch: &str) -> &'static str {
-    if target_arch == "arm" {
-        "basic"
-    } else {
-        "soxr"
-    }
-}
-
-/// Generates `/run/shairport-sync.conf` on daemon startup (AUD-002).
-pub fn generate_shairport_config(dest: &Path) -> std::io::Result<()> {
-    let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
-    let (output_device, mixer_control_name) = select_alsa_card_config(&cards);
-    let interpolation = select_shairport_interpolation(std::env::consts::ARCH);
-    let conf = format!(
-        r#"// Generated by robine-wake (AUD-002)
-general = {{
-    name = "Robine Wake Bedroom";
-    interpolation = "{interpolation}";
-}};
-
-alsa = {{
-    output_device = "{output_device}";
-    output_format = "S32";
-    mixer_control_name = "{mixer_control_name}";
-}};
-"#
-    );
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(dest, conf)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,15 +116,8 @@ struct AudioInner {
 
 impl AudioSink {
     pub fn new() -> Self {
-        let service_dir = std::env::var("ROBINE_RS_SERVICES")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/etc/service"));
-        Self::with_service_dir(service_dir)
-    }
-
-    pub fn with_service_dir(service_dir: impl Into<PathBuf>) -> Self {
         Self {
-            arbitrator: AudioArbitrator::new(service_dir),
+            arbitrator: AudioArbitrator::new(Vec::new()),
             inner: Mutex::new(AudioInner {
                 active_session_id: None,
                 current_sound_id: None,
@@ -189,6 +127,34 @@ impl AudioSink {
             }),
             output: None,
         }
+    }
+
+    /// The music receivers that yield the speaker to wake audio.
+    pub fn with_receivers(mut self, receivers: Vec<Arc<dyn MusicReceiver>>) -> Self {
+        self.arbitrator = AudioArbitrator::new(receivers);
+        self
+    }
+
+    /// A receiver's `Health.snapshot/0` entry, if attached.
+    pub fn receiver_status(&self, key: &str) -> Option<serde_json::Value> {
+        self.arbitrator.receiver_status(key)
+    }
+
+    /// `restore_music_level/1` at boot: the sound card may still be probing,
+    /// so the music level is retried every second until the mixer accepts
+    /// it. Wake audio owns the mixer while it plays and supersedes it.
+    pub async fn restore_music_level_at_boot(self: Arc<Self>) {
+        let Some(output) = &self.output else { return };
+        for _ in 0..MUSIC_LEVEL_ATTEMPTS {
+            if self.inner.lock().unwrap().is_playing {
+                return;
+            }
+            if output.set_music_level(music_mixer_db()).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        eprintln!("audio: music level still not applied after {MUSIC_LEVEL_ATTEMPTS} attempts");
     }
 
     /// Drives the speaker through `output` from now on.
@@ -203,19 +169,6 @@ impl AudioSink {
             Some(output) => output.status(),
             None => serde_json::json!({ "driver": "memory", "state": "unavailable" }),
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn arbitrator(&self) -> &AudioArbitrator {
-        &self.arbitrator
-    }
-
-    pub fn airplay_available(&self) -> bool {
-        self.arbitrator.airplay_available()
-    }
-
-    pub fn bluetooth_available(&self) -> bool {
-        self.arbitrator.bluetooth_available()
     }
 
     #[allow(dead_code)]
@@ -252,9 +205,6 @@ impl Default for AudioSink {
 
 impl AudioPort for AudioSink {
     async fn play(&self, session_id: &str, sound_id: &str, gain: i64) -> Result<(), String> {
-        // Preempt external music receivers before opening output for an alarm (AUD-001, AUD-002, AUD-003)
-        self.arbitrator.preempt().await;
-
         let safe_gain = {
             let mut state = self.inner.lock().unwrap();
 
@@ -282,6 +232,9 @@ impl AudioPort for AudioSink {
             });
             safe_gain
         };
+
+        // The music receivers release ALSA before an alarm opens it (AUD-001, AUD-002, AUD-003).
+        self.arbitrator.preempt().await;
 
         match &self.output {
             Some(output) => output.play(sound_id, safe_gain).await,
@@ -338,8 +291,13 @@ impl AudioPort for AudioSink {
         if should_restore {
             if let Some(output) = &self.output {
                 output.stop().await;
+                // Between alarms the mixer stays at the music level; the
+                // receivers attenuate in software.
+                if let Err(error) = output.set_music_level(music_mixer_db()).await {
+                    eprintln!("audio: music level not applied: {error}");
+                }
             }
-            // Restore music receivers after session ends (AUD-001, AUD-002, AUD-003)
+            // Resume the music receivers after the session ends (AUD-001, AUD-002, AUD-003).
             self.arbitrator.restore().await;
         }
 
@@ -352,6 +310,67 @@ impl AudioPort for AudioSink {
 const PLAYER_RETRY_DELAYS_MS: &[u64] = &[250, 500, 1_000, 2_000];
 const MINIMUM_AUDIBLE_DB: f64 = -45.0;
 const MAXIMUM_SAFE_DB: f64 = 0.0;
+/// Music receivers attenuate in software below this hardware level; it is
+/// separate from the wake-audio ceiling above.
+const MAXIMUM_MUSIC_DB: f64 = 0.0;
+const MUSIC_LEVEL_ATTEMPTS: u32 = 120;
+/// Stopping a receiver returns before its process has closed the card.
+const OUTPUT_RELEASE_TIMEOUT: Duration = Duration::from_millis(3_000);
+const RELEASE_POLL: Duration = Duration::from_millis(50);
+
+/// `music_mixer_db` (`ROBINE_MUSIC_MIXER_DB`, 0 dB as v1).
+fn music_mixer_db() -> f64 {
+    std::env::var("ROBINE_MUSIC_MIXER_DB")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// `Alsa.music_level_args/1`'s level.
+pub fn music_level(decibels: f64) -> String {
+    format!("{:.1}dB", decibels.min(MAXIMUM_MUSIC_DB))
+}
+
+/// `Alsa.pcm_status_glob/1`: the playback substreams of the output's card,
+/// or of every card when the device does not name one by number.
+fn pcm_status_paths(device: &str, asound: &Path) -> Vec<PathBuf> {
+    let card = device
+        .strip_prefix("plug")
+        .unwrap_or(device)
+        .strip_prefix("hw:")
+        .map(|rest| rest.strip_prefix("CARD=").unwrap_or(rest))
+        .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>())
+        .filter(|digits| !digits.is_empty());
+    let entries = |dir: &Path, keep: &dyn Fn(&str) -> bool| -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| keep(&entry.file_name().to_string_lossy()))
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let cards = match card {
+        Some(card) => vec![asound.join(format!("card{card}"))],
+        None => entries(asound, &|name| name.starts_with("card")),
+    };
+    cards
+        .iter()
+        .flat_map(|card| entries(card, &|name| name.starts_with("pcm") && name.ends_with('p')))
+        .flat_map(|pcm| entries(&pcm, &|name| name.starts_with("sub")))
+        .map(|sub| sub.join("status"))
+        .collect()
+}
+
+/// `Alsa.output_released?/1`: every substream reads `closed`.
+fn output_released(paths: &[PathBuf]) -> bool {
+    paths.iter().all(|path| match std::fs::read_to_string(path) {
+        Ok(status) => status.trim() == "closed",
+        Err(_) => true,
+    })
+}
 
 /// Where and with what the speaker is driven (PLT-005).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -549,6 +568,7 @@ impl AlsaOutput {
         if let Some(previous) = player.take() {
             stop_player(previous).await;
         }
+        self.await_output_released(OUTPUT_RELEASE_TIMEOUT).await;
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(player_loop(executable, args, stopped));
         *player = Some(Player { stop, task });
@@ -581,6 +601,47 @@ impl AlsaOutput {
     pub async fn stop(&self) {
         if let Some(player) = self.player.lock().await.take() {
             stop_player(player).await;
+        }
+    }
+
+    /// `Alsa.set_music_level/1`: the hardware level the receivers play under.
+    pub async fn set_music_level(&self, decibels: f64) -> Result<(), String> {
+        let Some(amixer) = &self.config.amixer else {
+            return Err("amixer_not_found".to_string());
+        };
+        let args = [
+            "-D".to_string(),
+            self.config.mixer_device.clone(),
+            "--".into(),
+            "sset".into(),
+            self.config.control.clone(),
+            music_level(decibels),
+        ];
+        let output = tokio::process::Command::new(amixer)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .map_err(|e| format!("amixer: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("amixer exited with {}", output.status))
+        }
+    }
+
+    /// `Alsa.await_output_released/1`: a receiver may still be closing the
+    /// card. A card still busy after the timeout is logged only: the player
+    /// retries.
+    async fn await_output_released(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let paths = pcm_status_paths(&self.config.device, Path::new("/proc/asound"));
+        while !output_released(&paths) {
+            if tokio::time::Instant::now() >= deadline {
+                eprintln!("audio: wake audio starts on a busy output");
+                return;
+            }
+            tokio::time::sleep(RELEASE_POLL).await;
         }
     }
 
@@ -693,36 +754,119 @@ mod tests {
         assert!(sink.is_playing());
     }
 
-    #[tokio::test]
-    async fn arbitrator_preempts_and_restores_receivers() {
-        let temp = std::env::temp_dir().join(format!("audio-test-{}", uuid::Uuid::new_v4()));
-        let shairport_dir = temp.join("shairport-sync");
-        let bluealsa_dir = temp.join("bluealsa-aplay");
-        std::fs::create_dir_all(&shairport_dir).unwrap();
-        std::fs::create_dir_all(&bluealsa_dir).unwrap();
+    /// Records the arbitration calls in a shared journal.
+    struct FakeReceiver {
+        key: &'static str,
+        journal: Arc<Mutex<Vec<String>>>,
+    }
 
-        let sink = AudioSink::with_service_dir(&temp);
-        assert!(sink.airplay_available());
-        assert!(sink.bluetooth_available());
+    impl MusicReceiver for FakeReceiver {
+        fn key(&self) -> &'static str {
+            self.key
+        }
+        fn suspend(&self) {
+            self.journal.lock().unwrap().push(format!("{} suspend", self.key));
+        }
+        fn resume(&self) {
+            self.journal.lock().unwrap().push(format!("{} resume", self.key));
+        }
+        fn status(&self) -> serde_json::Value {
+            serde_json::json!({ "state": "available" })
+        }
+    }
+
+    fn fake_receivers(journal: &Arc<Mutex<Vec<String>>>) -> Vec<Arc<dyn MusicReceiver>> {
+        ["airplay", "bluetooth_audio"]
+            .into_iter()
+            .map(|key| Arc::new(FakeReceiver { key, journal: journal.clone() }) as Arc<dyn MusicReceiver>)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn wake_audio_suspends_the_receivers_once_and_resumes_them_on_stop() {
+        let journal = Arc::new(Mutex::new(Vec::new()));
+        let sink = AudioSink::new().with_receivers(fake_receivers(&journal));
         assert!(!sink.is_preempted());
+        assert_eq!(sink.receiver_status("airplay").unwrap()["state"], "available");
+        assert!(sink.receiver_status("lora").is_none());
 
         sink.play("sess-1", "alarm", 50).await.unwrap();
         assert!(sink.is_preempted());
+        // A retry or a new sound of the same alarm keeps them suspended.
+        sink.play("sess-1", "other", 50).await.unwrap();
+        // A stale session neither suspends nor resumes them.
+        assert!(sink.play("sess-old", "alarm", 50).await.is_err());
+        sink.stop("sess-old").await.unwrap();
+        assert_eq!(*journal.lock().unwrap(), ["airplay suspend", "bluetooth_audio suspend"]);
 
         sink.stop("sess-1").await.unwrap();
         assert!(!sink.is_preempted());
+        assert_eq!(
+            *journal.lock().unwrap(),
+            ["airplay suspend", "bluetooth_audio suspend", "airplay resume", "bluetooth_audio resume"]
+        );
+    }
+
+    /// End to end with the real receivers: a hung AirPlay receiver is killed
+    /// within a second, so the alarm starts at most then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_receiver_that_hangs_never_holds_up_the_alarm() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("robine-airplayd");
+        // Ignores every command, as a wedged receiver would.
+        std::fs::write(&executable, "#!/bin/sh\necho '{\"event\":\"ready\"}'\nwhile read -r line; do :; done\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let airplay = Arc::new(crate::air_play::AirPlay::start(
+            crate::air_play::AirPlayConfig {
+                enabled: true,
+                name: "Robine Wake Bedroom".into(),
+                executable,
+                device: "plughw:0".into(),
+                data_dir: dir.path().join("airplay"),
+                restart_delay: Duration::from_millis(10),
+            },
+            Box::new(|| true),
+        ));
+        for _ in 0..300 {
+            if airplay.status()["state"] == "available" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let sink = AudioSink::new().with_receivers(vec![airplay.clone()]);
+        let started = std::time::Instant::now();
+        sink.play("sess-1", "alarm", 50).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+        assert_eq!(sink.receiver_status("airplay").unwrap()["state"], "suspended");
+        sink.stop("sess-1").await.unwrap();
+        assert_eq!(airplay.status()["state"], "available", "a fresh receiver after the alarm");
     }
 
     #[test]
-    fn generates_shairport_configuration_file() {
-        let temp = std::env::temp_dir().join(format!("shairport-conf-{}", uuid::Uuid::new_v4()));
-        let conf_file = temp.join("shairport-sync.conf");
-        generate_shairport_config(&conf_file).unwrap();
+    fn waits_for_the_playback_substreams_of_the_output_card() {
+        let asound = tempfile::tempdir().unwrap();
+        let substream = |card: &str, pcm: &str, status: &str| {
+            let dir = asound.path().join(card).join(pcm).join("sub0");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("status"), status).unwrap();
+            dir.join("status")
+        };
+        let playback = substream("card0", "pcm0p", "state: RUNNING\n");
+        substream("card0", "pcm0c", "state: RUNNING\n");
+        let other = substream("card1", "pcm0p", "closed\n");
 
-        let contents = std::fs::read_to_string(&conf_file).unwrap();
-        assert!(contents.contains("Robine Wake Bedroom"));
-        assert!(contents.contains("plughw:CARD="));
-        assert!(contents.contains("Digital"));
+        assert_eq!(pcm_status_paths("plughw:0", asound.path()), vec![playback.clone()]);
+        assert_eq!(pcm_status_paths("hw:CARD=1,DEV=0", asound.path()), vec![other.clone()]);
+        assert_eq!(pcm_status_paths("plughw:CARD=sndrpihifiberry,DEV=0", asound.path()), [playback.clone(), other.clone()]);
+        assert!(!output_released(&[playback.clone(), other.clone()]));
+        std::fs::write(&playback, "closed\n").unwrap();
+        assert!(output_released(&[playback, other]));
+        assert!(output_released(&[asound.path().join("gone")]));
+        assert_eq!(music_level(0.0), "0.0dB");
+        assert_eq!(music_level(3.0), "0.0dB", "never above the music ceiling");
+        assert_eq!(music_level(-6.0), "-6.0dB");
     }
 
     #[test]
@@ -749,9 +893,6 @@ mod tests {
             select_alsa_card_config(""),
             ("plughw:CARD=Amp2,DEV=0", "Digital")
         );
-
-        assert_eq!(select_shairport_interpolation("arm"), "basic");
-        assert_eq!(select_shairport_interpolation("aarch64"), "soxr");
     }
 
     #[test]
@@ -867,7 +1008,7 @@ mod tests {
         ));
         sounds.ensure_default().unwrap();
 
-        let sink = AudioSink::with_service_dir(dir.join("service"))
+        let sink = AudioSink::new()
             .with_output(AlsaOutput::new(test_config(&dir), sounds));
         // An unknown sound falls back to the default tone.
         sink.play("sess-1", "no_such_sound", 40).await.unwrap();
@@ -913,6 +1054,8 @@ mod tests {
             [
                 "amixer -D hw:CARD=sndrpihifiberry,DEV=0 -- sset Digital -27.3dB",
                 "amixer -D hw:CARD=sndrpihifiberry,DEV=0 -- sset Digital 0%",
+                // Back to the music level for the receivers (v1 restore_music_level/1).
+                "amixer -D hw:CARD=sndrpihifiberry,DEV=0 -- sset Digital 0.0dB",
             ]
         );
         let aplay: Vec<&str> = calls.lines().filter(|l| l.starts_with("aplay")).collect();
