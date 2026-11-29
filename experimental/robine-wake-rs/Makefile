@@ -65,6 +65,9 @@ image: dist $(OUT)/.config
 	$(if $(filter 1,$(DEV)),echo 'BR2_PACKAGE_ROBINE_WAKE_DEV_MODE=y' >> $(OUT)/.config)
 	$(BR_MAKE) olddefconfig
 	$(BR_MAKE) robine-wake-dirclean robine-airplayd-dirclean
+	# rpi-firmware copies config.txt and cmdline.txt at install time and
+	# Buildroot does not track them: reinstall so a board edit reaches the image.
+	$(if $(filter rpi3 rpi0,$(BOARD)),$(BR_MAKE) rpi-firmware-dirclean)
 	$(WITH_ENV) $(BR_MAKE)
 	@ls -l $(OUT)/images
 
