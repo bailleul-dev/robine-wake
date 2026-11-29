@@ -43,7 +43,7 @@ Légende : ✅ conforme · 🟡 partiel (voir note) · ⏳ en cours · ❌ absen
 | `light_ambience.ex`, `audio/rain_dsp.ex` | — | ⏳ | |
 | `air_play.ex` (`robine-airplayd`) | — | ⏳ | |
 | `bluetooth_audio.ex` (BlueZ, BlueALSA) | — | ⏳ | BT sur la PL011, lumière guide sur `ttyS0` comme la v1 |
-| `lora/*` (SX1276) | — | ⏳ | `dtparam=spi=on` |
+| `lora/*` (SX1276) | `lora.rs`, `sx1276.rs` | ✅ | enveloppe v1, cache 5 min / 32, mêmes registres ; JSON illisible → `invalid_lora_request` (la v1 plante) ; pas encore essayé sur la radio |
 | `firmware.ex` | `health.rs` (`firmware`) + `robine-fw` | ✅ | A/B fwup, tryboot, validation |
 | `network.ex` | `health.rs` (`network`) + services runit | ✅ | |
 | `camera*`, `bed_detector.ex` | — | — | `camera_enabled: false` en production v1 |
