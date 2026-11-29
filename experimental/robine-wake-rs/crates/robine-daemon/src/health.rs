@@ -13,6 +13,8 @@ pub struct Inputs {
     pub uptime_ms: u64,
     pub clock_trusted: bool,
     pub clock: Value,
+    /// `Scheduler.status().next` values.
+    pub next_occurrences: Vec<String>,
     pub audio: Value,
     pub ipv4: Vec<[u8; 4]>,
     pub night_radio: Value,
@@ -99,18 +101,43 @@ fn firmware(version: &str, target: &str) -> Value {
 }
 
 /// `UpdatePolicy.status/0`.
-fn updates() -> Value {
-    let key = std::path::Path::new("/etc/robine-wake/fwup-key.pub").exists();
+pub const CRITICAL_WINDOW_SECONDS: i64 = 15 * 60;
+
+/// `UpdatePolicy.precheck/0`: why a signed update may not be installed now.
+fn update_refusal(inputs: &Inputs, key_present: bool) -> Option<&'static str> {
+    let now = Utc::now();
+    if inputs.target == "host" {
+        Some("host_target")
+    } else if !key_present {
+        Some("signing_key_unavailable")
+    } else if !inputs.clock_trusted {
+        Some("clock_untrusted")
+    } else if !inputs.active_session.is_null() {
+        Some("wake_session_active")
+    } else if inputs.next_occurrences.iter().any(|at| {
+        chrono::DateTime::parse_from_rfc3339(at)
+            .map_or(true, |at| (at.with_timezone(&Utc) - now).num_seconds() <= CRITICAL_WINDOW_SECONDS)
+    }) {
+        Some("alarm_critical_window")
+    } else {
+        None
+    }
+}
+
+/// `UpdatePolicy.status/0`.
+fn updates(inputs: &Inputs) -> Value {
+    let key = std::path::Path::new("/etc/robine-wake/fwup-key.pub").is_file();
     let mut status = json!({
-        "state": if key { "available" } else { "degraded" },
+        "state": "available",
         "transport": "authenticated_ssh_fwup",
         "signature": "ed25519_required",
         "public_key_present": key,
-        "critical_window_seconds": 900,
+        "critical_window_seconds": CRITICAL_WINDOW_SECONDS,
     });
-    if !key {
+    if let Some(reason) = update_refusal(inputs, key) {
+        status["state"] = json!(if reason == "host_target" { "available" } else { "degraded" });
         status["installable"] = json!(false);
-        status["reason"] = json!("signing_key_unavailable");
+        status["reason"] = json!(reason);
     }
     status
 }
@@ -147,7 +174,7 @@ pub fn snapshot(inputs: Inputs) -> Value {
         "firmware": firmware(inputs.version, inputs.target),
         "network": network,
         "night_radio": inputs.night_radio,
-        "updates": updates(),
+        "updates": updates(&inputs),
         "scheduler": {
             "state": if inputs.clock_trusted { "healthy" } else { "degraded" },
             "armed": inputs.clock_trusted,
@@ -160,4 +187,52 @@ pub fn snapshot(inputs: Inputs) -> Value {
         "storage": { "state": if storage_degraded { "degraded" } else { "available" } },
         "active_session": inputs.active_session,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs() -> Inputs {
+        Inputs {
+            version: "0.1.0",
+            target: "rpi3",
+            uptime_ms: 0,
+            clock_trusted: true,
+            clock: json!({}),
+            next_occurrences: Vec::new(),
+            audio: json!({}),
+            ipv4: Vec::new(),
+            night_radio: json!({}),
+            storage_error: None,
+            active_session: Value::Null,
+            guide_light: None,
+            metrics: json!({}),
+            authentication: json!({ "state": "available" }),
+        }
+    }
+
+    #[test]
+    fn the_update_policy_refuses_like_update_policy_ex() {
+        assert_eq!(update_refusal(&inputs(), true), None);
+        assert_eq!(update_refusal(&inputs(), false), Some("signing_key_unavailable"));
+        assert_eq!(update_refusal(&Inputs { target: "host", ..inputs() }, true), Some("host_target"));
+        assert_eq!(update_refusal(&Inputs { clock_trusted: false, ..inputs() }, true), Some("clock_untrusted"));
+        assert_eq!(
+            update_refusal(&Inputs { active_session: json!({ "id": "s" }), ..inputs() }, true),
+            Some("wake_session_active")
+        );
+        let soon = (Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+        let later = (Utc::now() + chrono::Duration::minutes(20)).to_rfc3339();
+        assert_eq!(update_refusal(&Inputs { next_occurrences: vec![later.clone()], ..inputs() }, true), None);
+        assert_eq!(
+            update_refusal(&Inputs { next_occurrences: vec![later, soon], ..inputs() }, true),
+            Some("alarm_critical_window")
+        );
+        assert_eq!(
+            update_refusal(&Inputs { next_occurrences: vec!["garbage".into()], ..inputs() }, true),
+            Some("alarm_critical_window"),
+            "an unreadable occurrence is treated as imminent"
+        );
+    }
 }

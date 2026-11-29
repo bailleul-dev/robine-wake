@@ -3,7 +3,6 @@
 //! Provides `robine-wake status`, `robine-wake can-update`, and `robine-wake logs`
 //! commands invoked from the shell or by update scripts (`robine-update`).
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -182,39 +181,11 @@ fn cmd_can_update(port: u16) {
         }
     };
 
-    // 1. Refuse during an active wake session (OPS-001.2)
-    if let Some(session) = health.get("active_session") {
-        if !session.is_null() {
-            eprintln!("robine-wake: update refused, a wake session is active");
-            std::process::exit(1);
-        }
-    }
-
-    // 2. Refuse if clock quality is untrusted (OPS-001.2, PLT-003.4)
-    let clock_quality = health
-        .pointer("/clock/quality")
-        .and_then(Value::as_str)
-        .unwrap_or("untrusted");
-    if clock_quality == "untrusted" {
-        eprintln!("robine-wake: update refused, system clock is untrusted");
+    // UpdatePolicy.precheck/0, as the daemon reports it (health.updates).
+    if health.pointer("/updates/installable") == Some(&Value::Bool(false)) {
+        let reason = health.pointer("/updates/reason").and_then(Value::as_str).unwrap_or("unknown");
+        eprintln!("robine-wake: update refused ({reason})");
         std::process::exit(1);
-    }
-
-    // 3. Refuse within 15 minutes of the next scheduled alarm (OPS-001.2)
-    if let Some(at_str) = health.pointer("/scheduler/next/at").and_then(Value::as_str) {
-        if let Ok(next_at) = DateTime::parse_from_rfc3339(at_str) {
-            let next_at_utc = next_at.with_timezone(&Utc);
-            let now = Utc::now();
-            let duration = next_at_utc.signed_duration_since(now);
-            if duration.num_seconds() > 0 && duration.num_minutes() < 15 {
-                eprintln!(
-                    "robine-wake: update refused, upcoming alarm at {at_str} is in {}m {}s (< 15 min)",
-                    duration.num_minutes(),
-                    duration.num_seconds() % 60
-                );
-                std::process::exit(1);
-            }
-        }
     }
 
     println!("robine-wake: update permitted by policy");

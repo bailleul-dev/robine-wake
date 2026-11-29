@@ -345,6 +345,7 @@ impl Host {
             uptime_ms: self.monotonic_ms(),
             clock_trusted: self.clock_trusted(),
             clock: self.clock.status(),
+            next_occurrences: Vec::new(),
             audio: self.audio.output_status(),
             ipv4: ipv4_addresses(),
             night_radio,
