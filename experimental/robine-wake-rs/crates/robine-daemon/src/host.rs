@@ -450,6 +450,8 @@ impl Host {
             guide_light: self.light.as_ref().map(|light| light.status()),
             metrics: self.event_log.metrics(),
             authentication: self.auth.status(),
+            airplay: self.audio.receiver_status("airplay"),
+            bluetooth_audio: self.audio.receiver_status("bluetooth_audio"),
         })
     }
 

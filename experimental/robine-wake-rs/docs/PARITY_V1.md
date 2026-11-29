@@ -38,11 +38,11 @@ Légende : ✅ conforme · 🟡 partiel (voir note) · ⏳ en cours · ❌ absen
 | `night_radio.ex` + rfkill | `night_radio.rs` | ✅ | |
 | `guide_light.ex` + UART | `guide_light.rs` | ✅ | `light_off`/`start_dawn` pilotés par les effets de session |
 | `sound_library.ex` | `sounds.rs` | ✅ | mêmes codes d'erreur d'import |
-| `audio.ex`, `audio/driver/alsa.ex` | `audio.rs` + `host.rs` | 🟡 | retries `[0, 250, 1000, 3000]` ms puis `audio_failed` |
+| `audio.ex`, `audio/driver/alsa.ex` | `audio.rs` + `host.rs` | 🟡 | arbitrage AirPlay/BT, retries `[0, 250, 1000, 3000]` ms ; `set_gain` sur une session périmée répond OK (la v1 : `stale_session`) |
 | `breathing.ex`, `audio/meditation_dsp.ex` | `breathing.rs`, `meditation_dsp.rs` | ✅ | DSP identique au bit près (empreintes de la v1) ; une interruption par le réveil coupe le son sans fondu |
 | `light_ambience.ex`, `audio/rain_dsp.ex` | `ambience.rs`, `rain_dsp.rs` | ✅ | un programme sans `duration_ms` ne joue pas d'ambiance (la v1 plante) |
-| `air_play.ex` (`robine-airplayd`) | — | ⏳ | |
-| `bluetooth_audio.ex` (BlueZ, BlueALSA) | — | ⏳ | BT sur la PL011, lumière guide sur `ttyS0` comme la v1 |
+| `air_play.ex` (`robine-airplayd`) | `air_play.rs` + paquet `robine-airplayd` | ✅ | suspension 1 s puis kill -9, session gardée |
+| `bluetooth_audio.ex` (BlueZ, BlueALSA) | `bluetooth_audio.rs` + bluez-alsa5 | ✅ | BT sur la PL011 (`krnbt=on`), lumière guide sur `ttyS0`, `core_freq=250` comme la v1 |
 | `lora/*` (SX1276) | `lora.rs`, `sx1276.rs` | ✅ | enveloppe v1, cache 5 min / 32, mêmes registres ; JSON illisible → `invalid_lora_request` (la v1 plante) ; pas encore essayé sur la radio |
 | `firmware.ex` | `health.rs` (`firmware`) + `robine-fw` | ✅ | A/B fwup, tryboot, validation |
 | `network.ex` | `health.rs` (`network`) + services runit | ✅ | |

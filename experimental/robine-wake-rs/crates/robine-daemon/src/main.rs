@@ -3,9 +3,11 @@
 //! Phase 1: the alarm API prototype ported from the v1 repository
 //! (`experimental/robine-wake-rs`). See `doc/specs`.
 
+mod air_play;
 mod ambience;
 mod audio;
 mod auth;
+mod bluetooth_audio;
 mod breathing;
 mod cli;
 mod clock;
@@ -23,6 +25,7 @@ mod mdns;
 mod meditation_dsp;
 mod night_radio;
 mod pi;
+mod port;
 mod rain_dsp;
 mod sounds;
 mod sx1276;
@@ -77,6 +80,19 @@ fn target() -> &'static str {
     }
 }
 
+/// `music_receivers`: AirPlay, then Bluetooth, each disabled unless its
+/// `ROBINE_*_ENABLED` flag is set (the Pi's env.board, as v1's target.exs).
+fn music_receivers() -> Vec<Arc<dyn audio::MusicReceiver>> {
+    let airplay = air_play::AirPlay::start(
+        air_play::AirPlayConfig::from_env(),
+        Box::new(|| !host::ipv4_addresses().is_empty()),
+    );
+    let bluetooth = bluetooth_audio::BluetoothAudio::start(bluetooth_audio::BluetoothAudioConfig::from_env(
+        Box::new(|| AlsaConfig::from_env().device),
+    ));
+    vec![Arc::new(airplay), Arc::new(bluetooth)]
+}
+
 #[tokio::main]
 async fn run_daemon(port: u16) {
     let data = setting("ROBINE_RS_DATA", "data/robine_wake_rs.json");
@@ -94,10 +110,12 @@ async fn run_daemon(port: u16) {
         Ok("alsa") => {
             let config = AlsaConfig::from_env();
             eprintln!("  audio  alsa {} ({})", config.device, config.control);
-            Arc::new(AudioSink::new().with_output(AlsaOutput::new(config, sounds.clone())))
+            AudioSink::new().with_output(AlsaOutput::new(config, sounds.clone()))
         }
-        _ => Arc::new(AudioSink::new()),
+        _ => AudioSink::new(),
     };
+    let audio = Arc::new(audio.with_receivers(music_receivers()));
+    tokio::spawn(audio.clone().restore_music_level_at_boot());
     let host = Host::new(
         HostConfig {
             data: data.clone(),

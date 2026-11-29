@@ -25,6 +25,9 @@ pub struct Inputs {
     pub guide_light: Option<Value>,
     pub metrics: Value,
     pub authentication: Value,
+    /// `AirPlay.status/0` and `BluetoothAudio.status/0`, when running.
+    pub airplay: Option<Value>,
+    pub bluetooth_audio: Option<Value>,
 }
 
 /// `Audio.status/0`: the ALSA capabilities and the last error.
@@ -189,8 +192,10 @@ pub fn snapshot(inputs: Inputs) -> Value {
         "updates": updates(&inputs),
         "scheduler": inputs.scheduler,
         "audio": audio,
-        "airplay": { "state": "unavailable", "reason": "not_started" },
-        "bluetooth_audio": { "state": "unavailable", "reason": "not_started" },
+        "airplay": inputs.airplay.unwrap_or_else(|| json!({ "state": "unavailable", "reason": "not_started" })),
+        "bluetooth_audio": inputs
+            .bluetooth_audio
+            .unwrap_or_else(|| json!({ "state": "unavailable", "reason": "not_started" })),
         "camera": { "state": "disabled", "enabled": false },
         "guide_light": inputs.guide_light,
         "storage": { "state": if storage_degraded { "degraded" } else { "available" } },
@@ -219,6 +224,8 @@ mod tests {
             guide_light: None,
             metrics: json!({}),
             authentication: json!({ "state": "available" }),
+            airplay: None,
+            bluetooth_audio: None,
         }
     }
 
