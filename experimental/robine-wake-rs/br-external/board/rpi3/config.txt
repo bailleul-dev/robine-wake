@@ -20,6 +20,8 @@ enable_uart=1
 # life; robine-leds turns them off once the daemon is healthy.
 dtparam=eth_led0=14
 dtparam=eth_led1=14
+# SX1276 LoRa radio of the remote button on SPI0 CE0 (/dev/spidev0.0), as v1.
+dtparam=spi=on
 [pi02]
 dtoverlay=merus-amp
 enable_uart=0

@@ -8,7 +8,7 @@
 //! night radio window.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -62,6 +62,8 @@ pub struct Host {
     started: Instant,
     event_log: EventLog,
     auth: Auth,
+    /// The LoRa receiver, when started (`lora::start_from_env`).
+    lora: OnceLock<crate::lora::Lora>,
 }
 
 pub fn platform(config: &HostConfig) -> Platform {
@@ -122,6 +124,7 @@ impl Host {
             light,
             audio_target,
             started: Instant::now(),
+            lora: OnceLock::new(),
         });
         {
             let mut inner = host.inner.lock().unwrap();
@@ -320,7 +323,7 @@ impl Host {
         pi::Status {
             health: self.health_without_session(),
             sounds: self.sounds.list(),
-            lora: json!({ "state": "disabled", "frequency_hz": null }),
+            lora: self.lora_status(),
             http_port: self.config.http_port,
         }
     }
@@ -355,6 +358,15 @@ impl Host {
             metrics: self.event_log.metrics(),
             authentication: self.auth.status(),
         })
+    }
+
+    pub fn attach_lora(&self, lora: crate::lora::Lora) {
+        let _ = self.lora.set(lora);
+    }
+
+    /// `LoRaServer.safe_status/0`.
+    pub fn lora_status(&self) -> Value {
+        self.lora.get().map_or_else(crate::lora::disabled_status, crate::lora::Lora::status)
     }
 
     /// `Health.snapshot/0`.
