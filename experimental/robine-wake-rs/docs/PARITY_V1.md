@@ -1,0 +1,57 @@
+# Parité 1:1 avec le firmware v1 (Elixir/Nerves)
+
+La v1 (`lib/robine_wake/*`, `lib/robine_wake_web/router.ex`, `config/*.exs`) est
+la référence : le firmware Rust du Pi 3 doit se comporter pareil, vu de l'app,
+du réseau et du matériel. Ce tableau suit chaque module de la v1.
+
+Légende : ✅ conforme · 🟡 partiel (voir note) · ⏳ en cours · ❌ absent · — sans objet
+
+## Domaine (crate `robine-api` / `robine-core`, partagé avec l'ESP32)
+
+| Module v1 | Rust | État | Notes |
+|---|---|---|---|
+| `alarm.ex` | `robine-core/src/alarm.rs` | ✅ | `camera_enabled: false` : `dismiss_policy` forcé à `manual` |
+| `wake_session.ex` | `robine-core/src/session.rs` | ✅ | 90 min audibles, failed_safe, phase forte, test_mode, effets lumière |
+| `nap.ex` | `robine-core/src/nap.rs` | ✅ | |
+| `settings.ex` | `robine-api/src/device.rs` | ⏳ | historique, export, révisions |
+| `scheduler.ex` | `robine-api/src/device.rs` | ⏳ | rattrapage, sessions manquées, `status` |
+| `session_recovery.ex` | `robine-api/src/device.rs` | ⏳ | reprise de `audible_ms` et du snooze après reboot |
+| `remote_button.ex` | `robine-api/src/device.rs` | ⏳ | appairage, HMAC, compteurs |
+| `command_cache.ex` | `robine-api/src/command.rs` | ⏳ | taille du cache d'idempotence |
+| `bluetooth/command.ex` (opérations) | `robine-api/src/command.rs` + `robine-daemon/src/pi.rs` | ✅ | même enveloppe, mêmes opérations dans le même ordre |
+
+## Pi (crate `robine-daemon`)
+
+| Module v1 | Rust | État | Notes |
+|---|---|---|---|
+| `router.ex` | `http.rs` | ✅ | routes, enveloppes `{data}`, statuts, CSRF, 404 JSON, `/legacy` |
+| `csrf.ex` | `http.rs` (`protect_csrf`) | ✅ | jeton par démarrage |
+| `mcp.ex`, `mcp/rate_limiter.ex` | `mcp.rs` | ✅ | 10 outils, validation des arguments, origine, 120 req/min |
+| `event_stream.ex` | `events.rs` + `http.rs` | ✅ | `ready`, rejeu de 64, keep-alive 15 s |
+| `event_log.ex` | `event_log.rs` | 🟡 | les événements de session attendent leur remontée par le device |
+| `diagnostics.ex` | `http.rs` (`diagnostics`) | ✅ | |
+| `health.ex` | `health.rs` | 🟡 | `scheduler` attend `Device::scheduler_status` |
+| `update_policy.ex` | `health.rs` + `cli.rs can-update` | 🟡 | prochaines occurrences attendues du scheduler |
+| `clock_quality.ex`, `clock.ex` | `clock.rs` | ✅ | non fiable au boot, NTP ou confirmation, collant |
+| `auth.ex` | `auth.rs` | ✅ | statut et effacement (aucune route ne vérifie de mot de passe en v1) |
+| `persistence.ex` | `v1file.rs` | ✅ | même fichier `robine_wake.json` (schéma 1), écriture atomique 0600 |
+| `night_radio.ex` + rfkill | `night_radio.rs` | ✅ | |
+| `guide_light.ex` + UART | `guide_light.rs` | ✅ | `light_off`/`start_dawn` pilotés par les effets de session |
+| `sound_library.ex` | `sounds.rs` | ✅ | mêmes codes d'erreur d'import |
+| `audio.ex`, `audio/driver/alsa.ex` | `audio.rs` + `host.rs` | 🟡 | retries `[0, 250, 1000, 3000]` ms puis `audio_failed` |
+| `breathing.ex`, `audio/meditation_dsp.ex` | — | ⏳ | |
+| `light_ambience.ex`, `audio/rain_dsp.ex` | — | ⏳ | |
+| `air_play.ex` (`robine-airplayd`) | — | ⏳ | |
+| `bluetooth_audio.ex` (BlueZ, BlueALSA) | — | ⏳ | BT sur la PL011, lumière guide sur `ttyS0` comme la v1 |
+| `lora/*` (SX1276) | — | ⏳ | `dtparam=spi=on` |
+| `firmware.ex` | `health.rs` (`firmware`) + `robine-fw` | ✅ | A/B fwup, tryboot, validation |
+| `network.ex` | `health.rs` (`network`) + services runit | ✅ | |
+| `camera*`, `bed_detector.ex` | — | — | `camera_enabled: false` en production v1 |
+| `bluetooth/server.ex`, BlueHeron (BLE GATT) | — | — | `bluetooth_enabled: false` sur la cible v1 |
+
+## Écarts assumés
+
+- **Réveil sans caméra.** Comme la v1 en production, la caméra est désactivée.
+  `/api/simulation/observation` et `/api/camera/calibrate` répondent donc 404.
+- **Pas de contrôle BLE.** C'est déjà le cas sur la cible v1 : le contrôleur
+  Bluetooth sert au récepteur audio.
