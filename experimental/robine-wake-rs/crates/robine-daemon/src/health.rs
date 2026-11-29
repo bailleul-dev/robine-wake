@@ -19,6 +19,7 @@ pub struct Inputs {
     pub active_session: Value,
     pub guide_light: Option<Value>,
     pub metrics: Value,
+    pub authentication: Value,
 }
 
 /// `ClockQuality.status/0`.
@@ -133,7 +134,8 @@ pub fn snapshot(inputs: Inputs) -> Value {
 
     // health_state/7: scheduler and settings errors are unhealthy; the
     // clock, network, audio (and a camera, absent here) only degrade.
-    let degraded = !inputs.clock_trusted
+    let degraded = inputs.authentication["state"] != "available"
+        || !inputs.clock_trusted
         || !matches!(network["state"].as_str(), Some("available" | "healthy" | "silenced"))
         || audio["capabilities"]["state"] != "available";
     let state = if storage_degraded {
@@ -148,7 +150,7 @@ pub fn snapshot(inputs: Inputs) -> Value {
         "state": state,
         "version": inputs.version,
         "target": inputs.target,
-        "authentication": { "state": "available", "mode": "local_network" },
+        "authentication": inputs.authentication,
         "now": Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
         "clock": clock,
         "uptime_ms": inputs.uptime_ms,

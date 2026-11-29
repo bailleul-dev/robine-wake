@@ -67,6 +67,7 @@ pub struct Pi<'a> {
     pub clock_trusted: bool,
     pub monotonic_ms: u64,
     pub event_log: &'a crate::event_log::EventLog,
+    pub auth: &'a crate::auth::Auth,
 }
 
 impl Pi<'_> {
@@ -284,6 +285,9 @@ impl Extension for Pi<'_> {
         out.persist = true;
         if let Err(error) = self.event_log.clear(chrono::Utc::now()) {
             eprintln!("event log: cannot clear: {error}");
+        }
+        if let Err(error) = self.auth.factory_reset() {
+            eprintln!("auth: cannot remove {}: {error}", self.auth.path().display());
         }
     }
 }

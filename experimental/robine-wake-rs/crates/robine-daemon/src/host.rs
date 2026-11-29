@@ -23,6 +23,7 @@ use crate::guide_light::GuideLight;
 use crate::night_radio::{self, NightRadio, Rfkill};
 use crate::pi::{self, Pi};
 use crate::sounds::Sounds;
+use crate::auth::Auth;
 use crate::event_log::{Attrs, EventLog};
 use crate::v1file::{Extra, V1File};
 
@@ -60,6 +61,7 @@ pub struct Host {
     audio_target: watch::Sender<AudioTarget>,
     started: Instant,
     event_log: EventLog,
+    auth: Auth,
 }
 
 pub fn platform(config: &HostConfig) -> Platform {
@@ -109,6 +111,7 @@ impl Host {
                 storage_error,
                 light_failing: false,
             }),
+            auth: Auth::new(config.data.with_file_name("robine_wake_auth.json")),
             event_log: EventLog::new(config.data.with_file_name("robine_wake_critical_events.json"), Utc::now()),
             file,
             config,
@@ -169,6 +172,7 @@ impl Host {
             clock_trusted: ctx.clock_trusted,
             monotonic_ms: ctx.monotonic_ms,
             event_log: &self.event_log,
+            auth: &self.auth,
         };
         let (response, outcome) = device.handle_with(request, &ctx, &mut ext);
         self.apply(&mut inner, outcome, &ctx);
@@ -343,6 +347,7 @@ impl Host {
             active_session,
             guide_light: self.light.as_ref().map(|light| light.status()),
             metrics: self.event_log.metrics(),
+            authentication: self.auth.status(),
         })
     }
 

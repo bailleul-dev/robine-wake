@@ -165,8 +165,8 @@ restore-v1:
 	       cp -a /data/robine-wake/v1/sounds/. /data/sounds/; fi; \
 	     sv stop robine-wake; \
 	     cp /data/robine-wake/v1/robine_wake.json /data/robine-wake/robine_wake.json; \
-	     if [ -f /data/robine-wake/v1/robine_wake_critical_events.json ]; then \
-	       cp /data/robine-wake/v1/robine_wake_critical_events.json /data/robine-wake/; fi; \
+	     for f in robine_wake_critical_events.json robine_wake_auth.json; do \
+	       if [ -f /data/robine-wake/v1/$$f ]; then cp /data/robine-wake/v1/$$f /data/robine-wake/; fi; done; \
 	     sv start robine-wake; sleep 2; sv status robine-wake'
 
 test:

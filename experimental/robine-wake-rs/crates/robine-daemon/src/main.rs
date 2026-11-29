@@ -4,6 +4,7 @@
 //! (`experimental/robine-wake-rs`). See `doc/specs`.
 
 mod audio;
+mod auth;
 mod cli;
 mod clock;
 mod event_log;
