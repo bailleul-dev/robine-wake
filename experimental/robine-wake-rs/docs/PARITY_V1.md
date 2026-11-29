@@ -55,3 +55,18 @@ Légende : ✅ conforme · 🟡 partiel (voir note) · ⏳ en cours · ❌ absen
   `/api/simulation/observation` et `/api/camera/calibrate` répondent donc 404.
 - **Pas de contrôle BLE.** C'est déjà le cas sur la cible v1 : le contrôleur
   Bluetooth sert au récepteur audio.
+- **Corrected v1 bugs (decision of 2026-11-29).** Where v1 crashes or races,
+  Rust keeps the corrected behaviour:
+  - **Alarm during breathing:** the alarm cuts the breathing sound at once.
+    v1's background fade can get the alarm sound refused (`stale_session`).
+  - **Light program without `duration_ms`:** it plays no ambience. In v1 the
+    ambience server crashes and the request gets no JSON reply.
+  - **Unreadable LoRa JSON:** it is answered with `invalid_lora_request`. In
+    v1 the LoRa server crashes and the packet gets no reply.
+  - **Linux SPI/IO errors:** their text is the system's, not Elixir's `inspect`.
+
+## Remains to be validated on the Pi
+
+The HiFiBerry speaker, the ESP32 guide light on `ttyS0`, the SX1276 radio and
+Bluetooth A2DP: tested only with simulators and in QEMU (no sound card, no
+peripherals there).
