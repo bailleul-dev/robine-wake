@@ -28,9 +28,15 @@ mkdir -p /var/run/wpa_supplicant
 # A previous run's supplicant (service restart) still holds the interface.
 killall wpa_supplicant 2>/dev/null && sleep 1
 echo "wifi: wpa_supplicant on wlan0 with $conf"
-wpa_supplicant -B -s -i wlan0 -c "$conf" || {
-	echo "wifi: wpa_supplicant failed"
+# Buildroot's wpa_supplicant has no syslog (-s): it logs to a file instead,
+# which the boot log keeps. A bad option prints the usage and exits 0, so the
+# process itself is checked.
+wpa_supplicant -B -t -i wlan0 -c "$conf" -f /run/wpa_supplicant.log
+sleep 1
+if ! pidof wpa_supplicant >/dev/null; then
+	echo "wifi: wpa_supplicant did not start"
+	tail -n 20 /run/wpa_supplicant.log 2>/dev/null
 	exec sleep 10
-}
+fi
 ip link set wlan0 up
 exec udhcpc -f -i wlan0 -s /usr/share/udhcpc/default.script

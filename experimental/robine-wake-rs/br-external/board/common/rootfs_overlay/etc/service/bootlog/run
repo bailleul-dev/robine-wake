@@ -21,6 +21,10 @@ snapshot() {
 			echo "--- $log"
 			tail -n 100 "$log"
 		done
+		if [ -f /run/wpa_supplicant.log ]; then
+			echo "--- /run/wpa_supplicant.log"
+			tail -n 100 /run/wpa_supplicant.log
+		fi
 		echo "--- dmesg"
 		dmesg
 	} > "$dir/boot.0.txt.tmp" 2>&1
