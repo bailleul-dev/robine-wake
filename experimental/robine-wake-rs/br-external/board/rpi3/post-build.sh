@@ -29,9 +29,9 @@ if [ -n "${ROBINE_WIFI_SSID:-}" ]; then
 			;;
 	esac
 	umask 077
+	# Buildroot's wpa_supplicant has no control interface: a ctrl_interface
+	# line makes it reject the whole file.
 	cat > "$TARGET_DIR/etc/wpa_supplicant.conf" <<-WPA
-	ctrl_interface=/var/run/wpa_supplicant
-	update_config=0
 	country=FR
 
 	network={
