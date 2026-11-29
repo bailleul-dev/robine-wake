@@ -427,7 +427,7 @@ async fn state(State(app): State<Shared>) -> Response {
             "smartphone_dismiss": smartphone,
             "breathing": { "active": false },
             "remote_button": remote_button,
-            "lora": { "state": "disabled", "frequency_hz": null },
+            "lora": app.host.lora_status(),
             "night_radio": app.host.night_radio_status(),
         }),
     )

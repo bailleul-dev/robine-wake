@@ -13,11 +13,13 @@ mod guide_light;
 mod health;
 mod host;
 mod http;
+mod lora;
 mod mcp;
 mod mdns;
 mod night_radio;
 mod pi;
 mod sounds;
+mod sx1276;
 mod v1file;
 mod watchdog;
 
@@ -103,6 +105,7 @@ async fn run_daemon(port: u16) {
         guide_light::GuideLight::from_env(),
     );
     host::start_ticker(host.clone());
+    lora::start_from_env(&host);
     tokio::spawn(host::run_audio(host.clone()));
 
     let app = Arc::new(App {
