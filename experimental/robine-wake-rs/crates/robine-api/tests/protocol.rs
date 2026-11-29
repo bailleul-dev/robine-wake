@@ -2,7 +2,7 @@
 //! `transport.ts`) and the remote button firmware (`hardware/remote_button`).
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
-use robine_api::{sounds, Context, Device, Platform, SESSION_CHANGED, STATE_CHANGED};
+use robine_api::{LightProgram, sounds, Context, Device, Platform, SESSION_CHANGED, STATE_CHANGED};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -400,4 +400,30 @@ fn a_silent_speaker_fails_safe_until_a_snooze_retries_it() {
     assert_eq!(snoozed["state"], "snoozed");
     device.tick(&ctx(now + Duration::seconds(60)));
     assert_eq!(device.audio().unwrap().sound_id, "wake_up_call");
+}
+
+#[test]
+fn the_session_drives_the_guide_light_like_wake_session() {
+    let mut device = Device::new(platform());
+    let now = monday();
+    let mut alarm = app_alarm(None);
+    alarm["light_profile"] = json!({ "enabled": true, "end_behavior": "off" });
+    let id = ok(command(&mut device, now, "alarm.create", alarm))["id"].clone();
+    let mut programs = Vec::new();
+    let send = |device: &mut Device, programs: &mut Vec<LightProgram>, at: DateTime<Utc>, op: &str| {
+        let request = json!({ "v": 1, "id": format!("light-{op}-{}", at.timestamp_millis()), "op": op, "body": { "alarm_id": id } });
+        let (response, outcome) = device.handle(request.to_string().as_bytes(), &ctx(at));
+        programs.extend(outcome.light);
+        serde_json::from_slice::<Value>(&response).unwrap()
+    };
+    ok(send(&mut device, &mut programs, now, "alarm.trigger"));
+    for second in 1..3 {
+        let at = now + chrono::Duration::seconds(second);
+        programs.extend(device.tick(&ctx(at)).light);
+    }
+    // A test trigger rings from the start of the ramp: the whole dawn remains.
+    assert!(matches!(programs.first(), Some(LightProgram::Dawn { duration_ms }) if *duration_ms > 0), "{programs:?}");
+    ok(send(&mut device, &mut programs, now + chrono::Duration::seconds(3), "session.dismiss"));
+    // end_behavior "off" (the default) turns the light off on dismiss.
+    assert_eq!(programs.last(), Some(&LightProgram::Off), "{programs:?}");
 }

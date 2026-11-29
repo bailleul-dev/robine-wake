@@ -19,7 +19,20 @@ use serde_json::{json, Map, Value};
 use crate::command::CommandCache;
 use crate::dto::{self, iso8601};
 use crate::light::LightScene;
-use crate::{Context, Outcome, Platform, SESSION_CHANGED, STATE_CHANGED};
+use crate::{Context, LightProgram, Outcome, Platform, SESSION_CHANGED, STATE_CHANGED};
+
+/// The guide light programs among a session's effects.
+fn light_effects(effects: &[robine_core::SessionEffect], out: &mut Outcome) {
+    for effect in effects {
+        match effect {
+            robine_core::SessionEffect::LightDawn { duration_ms } => {
+                out.light.push(LightProgram::Dawn { duration_ms: *duration_ms })
+            }
+            robine_core::SessionEffect::LightOff => out.light.push(LightProgram::Off),
+            _ => {}
+        }
+    }
+}
 
 /// Wake sessions kept in the persistent history.
 const MAX_HISTORY: usize = 20;
@@ -498,8 +511,10 @@ impl Device {
             config.start_phase = AudioPhase::Strong;
         }
         let mut core = WakeSession::new(id.clone(), config, scheduled_for);
-        core.step(SessionEvent::Start, now)
+        let effects = core
+            .step(SessionEvent::Start, now)
             .map_err(|_| Error::Code("invalid_state"))?;
+        light_effects(&effects, out);
 
         self.push_record(SessionRecord {
             id,
@@ -539,7 +554,9 @@ impl Device {
             return;
         };
         let before = (active.core.status, active.core.audio_phase);
-        let _ = active.core.step(SessionEvent::Tick(now), now);
+        if let Ok(effects) = active.core.step(SessionEvent::Tick(now), now) {
+            light_effects(&effects, out);
+        }
         let after = (active.core.status, active.core.audio_phase);
         if before != after {
             self.session_changed(now, out);
@@ -553,8 +570,11 @@ impl Device {
         let now = seconds(ctx.now);
         if let Some(active) = self.active.as_mut() {
             let event = SessionEvent::AudioFailed { reason: reason.into() };
-            if active.core.step(event, now).is_ok_and(|effects| !effects.is_empty()) {
-                self.session_changed(now, &mut out);
+            if let Ok(effects) = active.core.step(event, now) {
+                light_effects(&effects, &mut out);
+                if !effects.is_empty() {
+                    self.session_changed(now, &mut out);
+                }
             }
         }
         out
@@ -582,6 +602,7 @@ impl Device {
             .core
             .step(SessionEvent::Snooze, now)
             .map_err(|error| Error::Code(error.code()))?;
+        light_effects(&effects, out);
 
         let dto = session_dto(active, None);
         if effects.is_empty() {
@@ -602,10 +623,11 @@ impl Device {
         let Some(active) = self.active.as_mut() else {
             return Ok(json!({ "state": "idle", "terminal_reason": "already_inactive" }));
         };
-        active
+        let effects = active
             .core
             .step(SessionEvent::Dismiss { source: origin.source() }, now)
             .map_err(|error: SessionError| Error::Code(error.code()))?;
+        light_effects(&effects, out);
         Ok(self.finish(now, out))
     }
 

@@ -43,7 +43,6 @@ struct Inner {
     extra: Extra,
     night_radio: NightRadio,
     /// Session id and state last seen, to follow transitions for the light.
-    light_session: Option<(String, String)>,
     storage_error: Option<String>,
 }
 
@@ -104,7 +103,6 @@ impl Host {
                 device,
                 extra,
                 night_radio: NightRadio::new(Rfkill::from_env()),
-                light_session: None,
                 storage_error,
             }),
             file,
@@ -231,7 +229,23 @@ impl Host {
             self.events.publish(event, None);
         }
         self.follow_audio(inner);
-        self.follow_light(inner);
+        // WakeSession.start_dawn/2 and light_off/1.
+        if let Some(light) = &self.light {
+            for program in &outcome.light {
+                light.start_program(program.to_json());
+            }
+        }
+    }
+
+    /// `WakeSession.audio_failed/1`, once the driver gave up on a sound.
+    pub fn audio_failed(&self, session_id: &str, reason: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.device.active_session_id() != Some(session_id) {
+            return;
+        }
+        let ctx = self.context();
+        let outcome = inner.device.audio_failed(reason, &ctx);
+        self.apply(&mut inner, outcome, &ctx);
     }
 
     fn follow_audio(&self, inner: &Inner) {
@@ -249,51 +263,6 @@ impl Host {
         });
     }
 
-    /// `WakeSession.start_dawn/2` and `light_off/1`: the dawn starts with the
-    /// ringing and reaches daylight at the alarm time; the light goes off
-    /// while snoozed, and at the end unless the alarm leaves it on.
-    fn follow_light(&self, inner: &mut Inner) {
-        let Some(light) = &self.light else { return };
-        let session = inner.device.active_session();
-        let current = session["id"]
-            .as_str()
-            .map(|id| (id.to_string(), session["state"].as_str().unwrap_or_default().to_string()));
-        if current == inner.light_session {
-            return;
-        }
-        let previous = std::mem::replace(&mut inner.light_session, current.clone());
-        let alarm_id = session["alarm_id"].as_str().map(String::from).or_else(|| {
-            previous
-                .as_ref()
-                .and_then(|(id, _)| inner.device.recent_sessions(1).first().filter(|s| s["id"] == id.as_str()).and_then(|s| s["alarm_id"].as_str().map(String::from)))
-        });
-        let alarm = alarm_id.and_then(|id| inner.device.alarms().iter().find(|alarm| alarm.id == id).cloned());
-        let Some(alarm) = alarm.filter(|alarm| alarm.light_profile.enabled) else { return };
-
-        match (&previous, &current) {
-            (_, Some((_, state))) if state == "ringing" => {
-                let target = alarm
-                    .next_occurrence(Utc::now() - chrono::Duration::seconds(alarm.prewake_seconds))
-                    .map(|at| at.with_timezone(&Utc));
-                let remaining = target.map_or(1, |at| (at - Utc::now()).num_milliseconds().max(1));
-                light.start_program(json!({ "program": "dawn", "duration_ms": remaining }));
-            }
-            (_, Some((_, state))) if state == "snoozed" => {
-                light.start_program(json!({ "program": "off" }));
-            }
-            (Some(_), None) => {
-                let ended = inner.device.recent_sessions(1);
-                let state = ended.first().and_then(|s| s["state"].as_str()).unwrap_or_default();
-                let leaves_on = format!("{:?}", alarm.light_profile.end_behavior).to_lowercase() == "leave";
-                if !matches!(state, "dismissed" | "timed_out") || !leaves_on {
-                    light.start_program(json!({ "program": "off" }));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Receives what the speaker must play; drive it with [`run_audio`].
     pub fn audio_target(&self) -> watch::Receiver<AudioTarget> {
         self.audio_target.subscribe()
     }
@@ -385,12 +354,15 @@ pub async fn run_audio(host: Arc<Host>) {
                     let _ = host.audio().set_gain(next_session, *next_gain).await;
                 }
             }
-            (current, Some((session, sound, gain))) => {
+            (current, Some((session, sound, _))) => {
                 if let Some((previous, _, _)) = current {
                     let _ = host.audio().stop(previous).await;
                 }
-                if let Err(error) = host.audio().play(session, sound, *gain).await {
+                if let Err(error) = play_with_retries(&host, &target, session, sound).await {
                     eprintln!("audio: cannot play {sound}: {error}");
+                    let host = host.clone();
+                    let (session, error) = (session.clone(), error.to_string());
+                    tokio::task::spawn_blocking(move || host.audio_failed(&session, &error));
                 }
             }
             (Some((session, _, _)), None) => {
@@ -403,6 +375,31 @@ pub async fn run_audio(host: Arc<Host>) {
             return;
         }
     }
+}
+
+/// The driver's retries (`AUDIO_RETRY_DELAYS_MS`), abandoned as soon as the
+/// session no longer wants this sound.
+async fn play_with_retries(
+    host: &Arc<Host>,
+    target: &watch::Receiver<AudioTarget>,
+    session: &str,
+    sound: &str,
+) -> Result<(), String> {
+    use robine_ports::AudioPort;
+    let mut last = String::new();
+    for delay in robine_core::session::AUDIO_RETRY_DELAYS_MS {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        let wanted = target.borrow().clone();
+        let gain = match wanted {
+            Some((s, w, g)) if s == session && w == sound => g,
+            _ => return Ok(()),
+        };
+        match host.audio().play(session, sound, gain).await {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error.to_string(),
+        }
+    }
+    Err(last)
 }
 
 /// The ticker: `Scheduler` and `WakeSession` timers, the night radio.

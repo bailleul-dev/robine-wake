@@ -79,9 +79,31 @@ pub struct Context {
     pub ipv4: Option<[u8; 4]>,
 }
 
+/// A guide light program the session asks for (`WakeSession.start_dawn/2`,
+/// `light_off/1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LightProgram {
+    Dawn { duration_ms: i64 },
+    Off,
+}
+
+impl LightProgram {
+    /// The `light.program` body.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            LightProgram::Dawn { duration_ms } => {
+                serde_json::json!({ "program": "dawn", "duration_ms": duration_ms })
+            }
+            LightProgram::Off => serde_json::json!({ "program": "off" }),
+        }
+    }
+}
+
 /// Side effects the caller must apply after a call.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
+    /// Guide light programs to start, in order.
+    pub light: Vec<LightProgram>,
     /// The persistent snapshot changed and must be saved.
     pub persist: bool,
     /// Events to publish to the server-sent event stream, in order.
@@ -105,6 +127,7 @@ impl Outcome {
     fn merge(&mut self, other: Outcome) {
         self.persist |= other.persist;
         self.clock_confirmed |= other.clock_confirmed;
+        self.light.extend(other.light);
         for event in other.events {
             self.publish(event);
         }
