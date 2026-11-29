@@ -12,6 +12,7 @@ pub struct Inputs {
     pub target: &'static str,
     pub uptime_ms: u64,
     pub clock_trusted: bool,
+    pub clock: Value,
     pub audio: Value,
     pub ipv4: Vec<[u8; 4]>,
     pub night_radio: Value,
@@ -20,18 +21,6 @@ pub struct Inputs {
     pub guide_light: Option<Value>,
     pub metrics: Value,
     pub authentication: Value,
-}
-
-/// `ClockQuality.status/0`.
-fn clock(trusted: bool) -> Value {
-    json!({
-        "state": if trusted { "healthy" } else { "degraded" },
-        "quality": if trusted { "trusted" } else { "untrusted" },
-        "trusted": trusted,
-        "source": if trusted { "ntp" } else { "boot" },
-        "confirmed_at": null,
-        "reason": if trusted { Value::Null } else { json!("confirmation_required") },
-    })
 }
 
 /// `Audio.status/0`: the ALSA capabilities and the last error.
@@ -127,7 +116,7 @@ fn updates() -> Value {
 }
 
 pub fn snapshot(inputs: Inputs) -> Value {
-    let clock = clock(inputs.clock_trusted);
+    let clock = inputs.clock.clone();
     let audio = audio(&inputs.audio);
     let network = network(&inputs.ipv4, &inputs.night_radio);
     let storage_degraded = inputs.storage_error.is_some();

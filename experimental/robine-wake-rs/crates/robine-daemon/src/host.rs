@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use crate::audio::AudioSink;
-use crate::clock::{Clock, ClockQuality};
+use crate::clock::Clock;
 use crate::events::EventStream;
 use crate::guide_light::GuideLight;
 use crate::night_radio::{self, NightRadio, Rfkill};
@@ -145,7 +145,7 @@ impl Host {
     }
 
     pub fn clock_trusted(&self) -> bool {
-        self.clock.quality() == ClockQuality::Trusted
+        self.clock.trusted()
     }
 
     fn context(&self) -> Context {
@@ -344,6 +344,7 @@ impl Host {
             target: self.config.target,
             uptime_ms: self.monotonic_ms(),
             clock_trusted: self.clock_trusted(),
+            clock: self.clock.status(),
             audio: self.audio.output_status(),
             ipv4: ipv4_addresses(),
             night_radio,
@@ -452,6 +453,7 @@ pub fn start_ticker(host: Arc<Host>) {
             let mut trusted = host.clock_trusted();
             loop {
                 std::thread::sleep(TICK);
+                host.clock.poll_ntp();
                 let now_trusted = host.clock_trusted();
                 if now_trusted != trusted {
                     trusted = now_trusted;

@@ -76,7 +76,7 @@ async fn run_daemon(port: u16) {
     let custom_sounds_dir = setting("ROBINE_RS_CUSTOM_SOUNDS", "/data/sounds");
 
     let sounds = Arc::new(Sounds::with_custom(&sounds_dir, &custom_sounds_dir));
-    let clock = Arc::new(Clock::new());
+    let clock = Arc::new(Clock::for_target(target()));
     if let Err(e) = sounds.ensure_default() {
         eprintln!("warning: cannot write the default alarm sound: {e}");
     }

@@ -1,59 +1,89 @@
-//! Clock quality monitoring and NTP synchronization check (PLT-003).
-//!
-//! Without a hardware RTC, the board restores a floor time from `/data/clock`.
-//! Until NTP synchronizes the system clock (or the user explicitly confirms it),
-//! the clock remains "untrusted" and silent alarm arming or updates are gated.
+//! `RobineWake.ClockQuality` (PLT-003): without a hardware RTC the board
+//! boots with an untrusted clock; NTP (`auto_confirm_ntp`) or the user
+//! (`clock.confirm`) makes it trusted, and it stays so for the boot.
 
-use chrono::{Datelike, Utc};
-use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClockQuality {
-    Trusted,
-    Untrusted,
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
+use serde_json::{json, Value};
+
+struct State {
+    trusted: bool,
+    source: &'static str,
+    confirmed_at: Option<DateTime<Utc>>,
+    reason: Option<&'static str>,
 }
 
 pub struct Clock {
-    confirmed: AtomicBool,
+    state: Mutex<State>,
+    auto_confirm_ntp: bool,
 }
 
 impl Clock {
-    pub fn new() -> Self {
+    /// `initial_time_quality` and `auto_confirm_ntp`.
+    pub fn new(initially_trusted: bool, auto_confirm_ntp: bool) -> Self {
         Self {
-            confirmed: AtomicBool::new(false),
+            state: Mutex::new(State {
+                trusted: initially_trusted,
+                source: if initially_trusted { "configured" } else { "boot" },
+                confirmed_at: None,
+                reason: if initially_trusted { None } else { Some("confirmation_required") },
+            }),
+            auto_confirm_ntp,
         }
     }
 
-    /// Explicitly mark the clock as trusted (API: clock.confirm).
+    /// The device (`config/target.exs`: untrusted, confirmed by NTP) or a
+    /// development host (`config/config.exs`: trusted).
+    pub fn for_target(target: &str) -> Self {
+        let device = target != "host";
+        let trusted = match std::env::var("ROBINE_INITIAL_TIME_QUALITY").as_deref() {
+            Ok("trusted") => true,
+            Ok("untrusted") => false,
+            _ => !device,
+        };
+        Self::new(trusted, device)
+    }
+
+    pub fn trusted(&self) -> bool {
+        self.state.lock().unwrap().trusted
+    }
+
+    fn trust(&self, source: &'static str) {
+        let mut state = self.state.lock().unwrap();
+        *state = State { trusted: true, source, confirmed_at: Some(Utc::now()), reason: None };
+    }
+
+    /// `ClockQuality.confirm/0`.
     pub fn confirm(&self) {
-        self.confirmed.store(true, Ordering::SeqCst);
+        self.trust("user_confirmed");
     }
 
-    /// Current clock quality based on kernel NTP sync and safety checks.
-    pub fn quality(&self) -> ClockQuality {
-        if self.confirmed.load(Ordering::SeqCst) {
-            return ClockQuality::Trusted;
+    /// The `NervesTime` subscription: trusts the clock once the kernel
+    /// reports NTP synchronisation. True when that just happened.
+    pub fn poll_ntp(&self) -> bool {
+        if !self.auto_confirm_ntp || self.trusted() {
+            return false;
         }
-
-        let now = Utc::now();
-        // Clocks prior to year 2026 are definitely uninitialized/restored from ancient epoch.
-        if now.year() < 2026 {
-            return ClockQuality::Untrusted;
+        // A clock before 2026 is the restored floor, never a synchronised one.
+        if Utc::now().year() < 2026 || !is_kernel_clock_synchronized() {
+            return false;
         }
-
-        if is_kernel_clock_synchronized() {
-            ClockQuality::Trusted
-        } else {
-            ClockQuality::Untrusted
-        }
+        self.trust("ntp");
+        true
     }
-}
 
-impl Default for Clock {
-    fn default() -> Self {
-        Self::new()
+    /// `ClockQuality.status/0`.
+    pub fn status(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        json!({
+            "state": if state.trusted { "healthy" } else { "degraded" },
+            "quality": if state.trusted { "trusted" } else { "untrusted" },
+            "trusted": state.trusted,
+            "source": state.source,
+            "confirmed_at": state.confirmed_at.map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            "reason": state.reason,
+        })
     }
 }
 
