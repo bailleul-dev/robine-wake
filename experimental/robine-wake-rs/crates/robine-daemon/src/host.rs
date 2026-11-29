@@ -21,7 +21,8 @@ use crate::clock::{Clock, ClockQuality};
 use crate::events::EventStream;
 use crate::guide_light::GuideLight;
 use crate::night_radio::{self, NightRadio, Rfkill};
-use crate::pi::{self, Pi};
+use crate::pi::{self, Evening, Pi};
+use crate::speaker::{Env, Light, NoLight, SinkSpeaker, Time};
 use crate::sounds::Sounds;
 use crate::auth::Auth;
 use crate::event_log::{Attrs, EventLog};
@@ -62,6 +63,10 @@ pub struct Host {
     started: Instant,
     event_log: EventLog,
     auth: Auth,
+    /// Breathing and the light ambience, apart from the device so their
+    /// fades never hold the wake session back (taken after `inner`).
+    evening: Mutex<Evening>,
+    speaker: SinkSpeaker,
 }
 
 pub fn platform(config: &HostConfig) -> Platform {
@@ -113,6 +118,8 @@ impl Host {
             }),
             auth: Auth::new(config.data.with_file_name("robine_wake_auth.json")),
             event_log: EventLog::new(config.data.with_file_name("robine_wake_critical_events.json"), Utc::now()),
+            evening: Mutex::new(Evening::default()),
+            speaker: SinkSpeaker::new(audio.clone()),
             file,
             config,
             clock,
@@ -163,20 +170,87 @@ impl Host {
         let status = self.status();
         let mut inner = self.inner.lock().unwrap();
         let ctx = self.context();
-        let Inner { device, extra, night_radio, .. } = &mut *inner;
-        let mut ext = Pi {
-            extra,
-            night_radio,
-            light: self.light.as_ref(),
-            status: &status,
-            clock_trusted: ctx.clock_trusted,
-            monotonic_ms: ctx.monotonic_ms,
-            event_log: &self.event_log,
-            auth: &self.auth,
+        let (response, outcome, events) = {
+            let mut evening = self.evening.lock().unwrap();
+            let Inner { device, extra, night_radio, .. } = &mut *inner;
+            let mut ext = Pi {
+                extra,
+                night_radio,
+                light: self.light.as_ref(),
+                status: &status,
+                clock_trusted: ctx.clock_trusted,
+                monotonic_ms: ctx.monotonic_ms,
+                event_log: &self.event_log,
+                auth: &self.auth,
+                evening: &mut evening,
+                env: self.evening_env(),
+            };
+            let (response, outcome) = device.handle_with(request, &ctx, &mut ext);
+            (response, outcome, std::mem::take(&mut ext.env.events))
         };
-        let (response, outcome) = device.handle_with(request, &ctx, &mut ext);
+        self.publish_all(events);
         self.apply(&mut inner, outcome, &ctx);
         response
+    }
+
+    /// What the evening sessions reach (`Audio`, `GuideLight`, `EventLog`).
+    fn evening_env(&self) -> Env<'_> {
+        Env {
+            speaker: &self.speaker,
+            light: match &self.light {
+                Some(light) => &**light as &dyn Light,
+                None => &NoLight,
+            },
+            log: &self.event_log,
+            time: self,
+            fade_step: crate::speaker::FADE_STEP,
+            events: Vec::new(),
+        }
+    }
+
+    fn publish_all(&self, events: Vec<&'static str>) {
+        let mut published: Vec<&str> = Vec::new();
+        for event in events {
+            if !published.contains(&event) {
+                published.push(event);
+                self.events.publish(event, None);
+            }
+        }
+    }
+
+    /// The timers of the breathing session and the light ambience.
+    pub fn evening_tick(&self) {
+        let mut env = self.evening_env();
+        self.evening.lock().unwrap().tick(&mut env);
+        self.publish_all(env.events);
+    }
+
+    /// `/api/breathing/start|volume|stop`, which call `Breathing` directly:
+    /// unlike `breathing.start`, the start leaves the light ambience alone.
+    pub fn breathing(&self, action: &str, body: &Value) -> Result<Value, &'static str> {
+        let wake_active = self.inner.lock().unwrap().device.active_session_id().is_some();
+        let integer = |key: &str| body.get(key).filter(|v| v.is_i64() || v.is_u64()).map(|v| v.as_i64().unwrap_or(i64::MAX));
+        let mut env = self.evening_env();
+        let result = {
+            let mut evening = self.evening.lock().unwrap();
+            match action {
+                "start" => match (body.get("cadence").and_then(Value::as_str), integer("duration_minutes"), integer("volume_percent")) {
+                    (Some(cadence), Some(minutes), Some(volume)) => {
+                        evening.breathing.start(&mut env, cadence, minutes, Some(volume), wake_active)
+                    }
+                    _ => Err("invalid_body"),
+                },
+                "volume" => evening.breathing.set_volume(&mut env, integer("volume_percent")),
+                _ => Ok(evening.breathing.stop(&mut env)),
+            }
+        };
+        self.publish_all(env.events);
+        result
+    }
+
+    /// `Breathing.status/0`, for `/api/state`.
+    pub fn breathing_status(&self) -> Value {
+        self.evening.lock().unwrap().breathing.status(self)
     }
 
     /// Runs one command and returns its decoded `body` or error, for the
@@ -263,6 +337,13 @@ impl Host {
         }
         for event in &outcome.events {
             self.events.publish(event, None);
+        }
+        // WakeSession.begin_ringing/1: the breathing and the ambience give
+        // the strip and the speaker to the alarm.
+        if inner.device.active_session_id().is_some() {
+            let mut env = self.evening_env();
+            self.evening.lock().unwrap().wake_started(&mut env);
+            self.publish_all(env.events);
         }
         self.follow_audio(inner);
         // WakeSession.start_dawn/2 and light_off/1.
@@ -377,6 +458,16 @@ impl Host {
     }
 }
 
+impl Time for Host {
+    fn monotonic_ms(&self) -> u64 {
+        Host::monotonic_ms(self)
+    }
+
+    fn now(&self) -> chrono::DateTime<Utc> {
+        Utc::now()
+    }
+}
+
 /// Plays what the device asks for (`Audio.play/2`, `set_gain/2`, `stop/1`).
 pub async fn run_audio(host: Arc<Host>) {
     use robine_ports::AudioPort;
@@ -442,6 +533,7 @@ async fn play_with_retries(
 
 /// The ticker: `Scheduler` and `WakeSession` timers, the night radio.
 pub fn start_ticker(host: Arc<Host>) {
+    let evening = host.clone();
     std::thread::Builder::new()
         .name("ticker".into())
         .spawn(move || {
@@ -457,6 +549,15 @@ pub fn start_ticker(host: Arc<Host>) {
             }
         })
         .expect("cannot start the ticker");
+    // Breathing and the light ambience on their own thread: a fade-out
+    // there never delays an alarm.
+    std::thread::Builder::new()
+        .name("evening".into())
+        .spawn(move || loop {
+            std::thread::sleep(TICK);
+            evening.evening_tick();
+        })
+        .expect("cannot start the evening ticker");
 }
 
 /// IPv4 addresses of the up, non-loopback interfaces (`Network.status/0`).

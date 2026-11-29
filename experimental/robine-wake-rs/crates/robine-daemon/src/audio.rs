@@ -516,6 +516,7 @@ impl AlsaOutput {
             "aplay": self.config.aplay.is_some(),
             "mpg123": self.config.mpg123.is_some(),
             "amixer": self.config.amixer.is_some(),
+            "meditation_ambience": "recorded_stereo_with_procedural_fallback",
         })
     }
 
@@ -543,16 +544,40 @@ impl AlsaOutput {
     pub async fn play(&self, sound_id: &str, gain: i64) -> Result<(), String> {
         // The level first, so the sound never starts at the previous one.
         let gain_result = self.set_gain(gain).await;
-        let (executable, args) = self.command_for(sound_id)?;
+        let (executable, args, procedural) = self.player_for(sound_id)?;
 
         let mut player = self.player.lock().await;
         if let Some(previous) = player.take() {
             stop_player(previous).await;
         }
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(player_loop(executable, args, stopped));
+        let task = if procedural {
+            tokio::spawn(crate::meditation_dsp::player(executable, args, meditation_seed(), stopped))
+        } else {
+            tokio::spawn(player_loop(executable, args, stopped))
+        };
         *player = Some(Player { stop, task });
         gain_result
+    }
+
+    /// The player of `sound_id`; the breathing ambience is the recorded storm,
+    /// or the procedural soundscape on `aplay` when the recording is missing
+    /// (`Alsa.play/2`, `recorded_stereo_with_procedural_fallback`).
+    fn player_for(&self, sound_id: &str) -> Result<(PathBuf, Vec<String>, bool), String> {
+        if sound_id != crate::breathing::SOUND {
+            return self.command_for(sound_id).map(|(executable, args)| (executable, args, false));
+        }
+        let recorded = self
+            .sounds
+            .file_for(crate::breathing::RECORDING)
+            .and_then(|path| self.config.playback_command(&path).ok());
+        match recorded {
+            Some((executable, args)) => Ok((executable, args, false)),
+            None => match &self.config.aplay {
+                Some(aplay) => Ok((aplay.clone(), crate::meditation_dsp::aplay_args(&self.config.device), true)),
+                None => Err("meditation_audio_unavailable".to_string()),
+            },
+        }
     }
 
     pub async fn set_gain(&self, gain: i64) -> Result<(), String> {
@@ -592,6 +617,15 @@ impl AlsaOutput {
             .as_ref()
             .is_some_and(|p| !p.task.is_finished())
     }
+}
+
+/// `:erlang.unique_integer([:positive, :monotonic])` seeds v1's soundscape:
+/// any seed will do, each session sounds a little different.
+fn meditation_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(1)
 }
 
 async fn stop_player(player: Player) {
