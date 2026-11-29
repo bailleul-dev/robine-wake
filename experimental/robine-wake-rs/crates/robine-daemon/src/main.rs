@@ -3,12 +3,16 @@
 //! Phase 1: the alarm API prototype ported from the v1 repository
 //! (`experimental/robine-wake-rs`). See `doc/specs`.
 
+mod ambience;
 mod audio;
 mod auth;
+mod breathing;
 mod cli;
 mod clock;
 mod event_log;
 mod events;
+#[cfg(test)]
+mod evening_tests;
 mod guide_light;
 mod health;
 mod host;
@@ -16,10 +20,13 @@ mod http;
 mod lora;
 mod mcp;
 mod mdns;
+mod meditation_dsp;
 mod night_radio;
 mod pi;
+mod rain_dsp;
 mod sounds;
 mod sx1276;
+mod speaker;
 mod v1file;
 mod watchdog;
 

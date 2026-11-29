@@ -7,8 +7,11 @@ use std::sync::Arc;
 use robine_api::{Context, Device, Extension, ExtensionError, Outcome, STATE_CHANGED};
 use serde_json::{json, Map, Value};
 
+use crate::ambience::{self, LightAmbience};
+use crate::breathing::{self, Breathing};
 use crate::guide_light::GuideLight;
 use crate::night_radio::{self, NightRadio};
+use crate::speaker::Env;
 use crate::v1file::Extra;
 
 /// `@operations` of the Elixir command module, in its order.
@@ -68,6 +71,45 @@ pub struct Pi<'a> {
     pub monotonic_ms: u64,
     pub event_log: &'a crate::event_log::EventLog,
     pub auth: &'a crate::auth::Auth,
+    pub evening: &'a mut Evening,
+    /// The speaker, the light and the clock of the evening sessions.
+    pub env: Env<'a>,
+}
+
+/// The evening sessions: `RobineWake.Breathing` and `RobineWake.LightAmbience`.
+#[derive(Default)]
+pub struct Evening {
+    pub breathing: Breathing,
+    pub ambience: LightAmbience,
+}
+
+impl Evening {
+    /// `WakeSession.begin_ringing/1`: `Breathing.interrupt/0` and
+    /// `LightAmbience.interrupt/0`, before the dawn and the alarm sound.
+    pub fn wake_started(&mut self, env: &mut Env) {
+        if self.breathing.active() {
+            self.breathing.interrupt(env);
+        }
+        if self.ambience.active() {
+            self.ambience.interrupt(env);
+        }
+    }
+
+    /// The timers of both sessions: the last breath, the ambience ticks.
+    pub fn tick(&mut self, env: &mut Env) {
+        self.breathing.tick(env);
+        self.ambience.tick(env);
+    }
+}
+
+/// `is_integer/1` on a JSON value; integers beyond `i64` saturate (they are
+/// out of every range anyway).
+fn json_integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) if number.is_i64() => number.as_i64(),
+        Value::Number(number) if number.is_u64() => Some(i64::MAX),
+        _ => None,
+    }
 }
 
 impl Pi<'_> {
@@ -105,16 +147,47 @@ impl Pi<'_> {
     }
 
     /// `light.program`, forwarded to the ESP32 (`LightAmbience.start/2`).
-    fn light_program(&mut self, body: &Map<String, Value>) -> Result<Value, ExtensionError> {
-        let light = self.light.ok_or(ExtensionError::Code("capability_unavailable"))?;
-        if let Some(ambience) = body.get("ambience") {
-            if !ambience.is_null() && ambience.get("sound_id").and_then(Value::as_str).is_none() {
-                return Err(ExtensionError::Code("validation_failed"));
-            }
-        }
+    /// A new program ends the breathing session, whose strip it takes; the
+    /// optional `ambience` plays along and ends with the light.
+    fn light_program(&mut self, device: &Device, body: &Map<String, Value>) -> Result<Value, ExtensionError> {
+        // `ambience/1`.
+        let request = match body.get("ambience") {
+            None | Some(Value::Null) => None,
+            Some(ambience) => match ambience.get("sound_id").and_then(Value::as_str) {
+                Some(sound_id) => Some(ambience::Request {
+                    sound_id: sound_id.to_string(),
+                    volume: ambience.get("volume_percent").map_or(Some(ambience::DEFAULT_VOLUME), json_integer),
+                }),
+                None => return Err(ExtensionError::Code("validation_failed")),
+            },
+        };
+        self.evening.breathing.stop(&mut self.env);
         let mut forwarded = body.clone();
         forwarded.remove("ambience");
-        light_reply(light.request_blocking("light.program", Value::Object(forwarded)))
+        let sounds = &self.status.sounds;
+        let exists = |id: &str| sounds.iter().any(|sound| sound["id"] == id);
+        let wake_active = device.active_session_id().is_some();
+        light_reply(self.evening.ambience.start(&mut self.env, forwarded, request, exists, wake_active))
+    }
+
+    /// `breathing.start`: the light ambience stops first.
+    fn breathing_start(&mut self, device: &Device, body: &Map<String, Value>) -> Result<Value, ExtensionError> {
+        let cadence = body.get("cadence").and_then(Value::as_str);
+        let minutes = body.get("duration_minutes").and_then(json_integer);
+        let (Some(cadence), Some(minutes)) = (cadence, minutes) else {
+            return Err(ExtensionError::Code("invalid_body"));
+        };
+        self.evening.ambience.stop(&mut self.env);
+        let volume = body.get("volume_percent").map_or(Some(breathing::DEFAULT_VOLUME), json_integer);
+        let wake_active = device.active_session_id().is_some();
+        self.evening
+            .breathing
+            .start(&mut self.env, cadence, minutes, volume, wake_active)
+            .map_err(ExtensionError::Code)
+    }
+
+    fn volume_percent(body: &Map<String, Value>) -> Result<i64, ExtensionError> {
+        body.get("volume_percent").and_then(json_integer).ok_or(ExtensionError::Code("invalid_body"))
     }
 }
 
@@ -125,7 +198,13 @@ fn light_reply(result: Result<Value, String>) -> Result<Value, ExtensionError> {
         Ok(body) => Ok(body),
         Err(error) => match error.strip_prefix("rejected:") {
             Some(code) => Err(ExtensionError::Code(leak(code))),
-            None => Err(ExtensionError::Code("light_unavailable")),
+            None => Err(ExtensionError::Code(match error.as_str() {
+                "capability_unavailable" => "capability_unavailable",
+                "invalid_ambience_volume" => "invalid_ambience_volume",
+                "sound_not_found" => "sound_not_found",
+                "wake_session_active" => "wake_session_active",
+                _ => "light_unavailable",
+            })),
         },
     }
 }
@@ -237,16 +316,19 @@ impl Extension for Pi<'_> {
         let result = match operation {
             "settings.night_radio.set" => self.set_night_radio(device, body, ctx, out),
             "camera.calibrate" => Err(ExtensionError::Code("capability_unavailable")),
-            "light.program" => self.light_program(body),
+            "light.program" => self.light_program(device, body),
             "light.get" => match self.light {
                 Some(light) => light_reply(light.request_blocking("light.get", json!({}))),
                 None => Err(ExtensionError::Code("capability_unavailable")),
             },
-            // Breathing and the light ambience play procedural sound on the
-            // speaker: not ported yet (docs/PARITY_V1.md).
-            "breathing.start" | "breathing.volume" | "breathing.stop" | "light.ambience.volume" => {
-                Err(ExtensionError::Code("capability_unavailable"))
-            }
+            "breathing.start" => self.breathing_start(device, body),
+            "breathing.volume" => Self::volume_percent(body).and_then(|volume| {
+                self.evening.breathing.set_volume(&mut self.env, Some(volume)).map_err(ExtensionError::Code)
+            }),
+            "breathing.stop" => Ok(self.evening.breathing.stop(&mut self.env)),
+            "light.ambience.volume" => Self::volume_percent(body).and_then(|volume| {
+                self.evening.ambience.set_volume(&mut self.env, Some(volume)).map_err(ExtensionError::Code)
+            }),
             // The guide light is on the ESP32: light.set is not a Pi operation.
             "light.set" => Err(ExtensionError::Code("unsupported_operation")),
             _ => return None,
@@ -268,8 +350,8 @@ impl Extension for Pi<'_> {
         );
         state.remove("hue");
         state.remove("hue_targets");
-        state.insert("breathing".into(), json!({ "active": false }));
-        state.insert("light_ambience".into(), json!({ "active": false }));
+        state.insert("breathing".into(), self.evening.breathing.status(self.env.time));
+        state.insert("light_ambience".into(), self.evening.ambience.status(self.env.time));
         state.insert("lora".into(), self.status.lora.clone());
         state.insert(
             "night_radio".into(),
@@ -283,6 +365,8 @@ impl Extension for Pi<'_> {
         // back to its defaults.
         self.extra.settings.clear();
         out.persist = true;
+        self.evening.breathing.stop(&mut self.env);
+        self.evening.ambience.stop(&mut self.env);
         if let Err(error) = self.event_log.clear(chrono::Utc::now()) {
             eprintln!("event log: cannot clear: {error}");
         }

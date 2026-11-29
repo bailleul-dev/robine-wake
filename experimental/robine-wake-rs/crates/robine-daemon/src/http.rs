@@ -69,9 +69,9 @@ pub fn router(app: Shared) -> Router {
         .route("/legacy", get(legacy))
         .route("/beta", get(|| async { redirect("/") }))
         .route("/api/state", get(state))
-        .route("/api/breathing/start", post(breathing))
-        .route("/api/breathing/volume", post(breathing))
-        .route("/api/breathing/stop", post(breathing))
+        .route("/api/breathing/start", post(|app, bytes| breathing(app, "start", bytes)))
+        .route("/api/breathing/volume", post(|app, bytes| breathing(app, "volume", bytes)))
+        .route("/api/breathing/stop", post(|app, bytes| breathing(app, "stop", bytes)))
         .route("/api/alarms", get(list_alarms).post(create_alarm))
         .route("/api/sounds", get(list_sounds).post(import_sound))
         .route("/api/export", get(export))
@@ -420,16 +420,12 @@ async fn state(State(app): State<Shared>) -> Response {
             "sessions": sessions,
             "active_session": active_session,
             "smartphone_dismiss": smartphone,
-            "breathing": { "active": false },
+            "breathing": app.host.breathing_status(),
             "remote_button": remote_button,
             "lora": app.host.lora_status(),
             "night_radio": app.host.night_radio_status(),
         }),
     )
-}
-
-async fn breathing() -> Response {
-    api_error_code("capability_unavailable")
 }
 
 async fn list_alarms(State(app): State<Shared>) -> Response {
@@ -523,6 +519,17 @@ macro_rules! body {
             Err(response) => return response,
         }
     };
+}
+
+/// `/api/breathing/*`: `{data: status}`, or the v1 error of the reason.
+async fn breathing(State(app): State<Shared>, action: &'static str, bytes: Bytes) -> Response {
+    let body = body!(bytes);
+    let host = app.host.clone();
+    match tokio::task::spawn_blocking(move || host.breathing(action, &body)).await {
+        Ok(Ok(status)) => json(200, json!({ "data": status })),
+        Ok(Err(reason)) => api_error_code(reason),
+        Err(_) => api_error_code("internal_error"),
+    }
 }
 
 async fn preview_alarm(bytes: Bytes) -> Response {
