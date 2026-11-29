@@ -59,10 +59,9 @@ const ANY_BODY: &[&str] = &[
     "remote_button.status",
 ];
 
-/// Read-only operations: replays are answered by executing them again, so
-/// only their fingerprint is kept. `CommandCache` keeps every response; not
-/// keeping the large read-only ones (`state.get`) saves the ESP32's RAM, and
-/// a replayed read answers the current state instead of the first one.
+/// Read-only operations. `CommandCache` keeps every response, as the Pi does
+/// (`Limits::cache_reads`); the ESP32 keeps only their fingerprint to save
+/// RAM, and a replayed read there answers the current state.
 const READ_ONLY: &[&str] = &[
     "capabilities.get",
     "state.get",
@@ -215,7 +214,7 @@ impl Device {
         }
 
         let response = self.execute(operation, envelope, ctx, ext, out);
-        let stored = (!READ_ONLY.contains(&operation)).then(|| response.clone());
+        let stored = (self.platform.limits.cache_reads || !READ_ONLY.contains(&operation)).then(|| response.clone());
         let capacity = self.platform.limits.command_cache_entries;
         self.cache.put(
             CacheEntry {

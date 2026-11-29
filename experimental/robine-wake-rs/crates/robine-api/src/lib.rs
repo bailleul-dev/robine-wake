@@ -92,6 +92,9 @@ pub struct Limits {
     pub max_history: usize,
     /// Request ids remembered for idempotent replays (`CommandCache`).
     pub command_cache_entries: usize,
+    /// Whether replayed read-only requests get their first response back
+    /// (`CommandCache` keeps every response) or are executed again.
+    pub cache_reads: bool,
 }
 
 impl Limits {
@@ -100,12 +103,15 @@ impl Limits {
         max_alarms: usize::MAX,
         max_history: 500,
         command_cache_entries: 256,
+        cache_reads: true,
     };
     /// The ESP32's RAM and its persistent snapshot.
     pub const ESP32: Limits = Limits {
         max_alarms: 24,
         max_history: 20,
         command_cache_entries: 32,
+        // A cached `state.get` is several kilobytes.
+        cache_reads: false,
     };
 }
 

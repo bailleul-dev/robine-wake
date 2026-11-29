@@ -15,9 +15,9 @@ Légende : ✅ conforme · 🟡 partiel (voir note) · ⏳ en cours · ❌ absen
 | `nap.ex` | `robine-core/src/nap.rs` | ✅ | |
 | `settings.ex` | `robine-api/src/device.rs` | ✅ | 500 sessions, purge à 30 jours, tri, réglage smartphone |
 | `scheduler.ex` | `robine-api/src/device.rs` | ✅ | rattrapage, sessions `missed`, `scheduler_status` |
-| `session_recovery.ex` | `robine-api/src/device.rs` | 🟡 | reprise de `audible_ms` et du snooze ; attend une horloge fiable (la v1 n'attend pas) |
+| `session_recovery.ex` | `robine-api/src/device.rs` | ✅ | reprise de `audible_ms` et du snooze au boot, quelle que soit l'horloge |
 | `remote_button.ex` | `robine-api/src/device.rs` | ✅ | `transport: lora` sur le Pi |
-| `command_cache.ex` | `robine-api/src/command.rs` | 🟡 | 256 entrées ; les lectures rejouées ne sont pas mises en cache |
+| `command_cache.ex` | `robine-api/src/command.rs` | ✅ | 256 entrées, toutes les réponses gardées (l'ESP32 ne garde pas les lectures, `Limits::cache_reads`) |
 | `bluetooth/command.ex` (opérations) | `robine-api/src/command.rs` + `robine-daemon/src/pi.rs` | ✅ | même enveloppe, mêmes opérations dans le même ordre |
 
 ## Pi (crate `robine-daemon`)

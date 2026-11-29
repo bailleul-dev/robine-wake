@@ -310,12 +310,9 @@ impl Device {
         self.schedule.clear();
         let enabled: Vec<Alarm> = self.alarms.iter().filter(|alarm| alarm.enabled).cloned().collect();
         for alarm in enabled {
-            // `maybe_record_expired_occurrence/2`, which only a trusted clock
-            // may decide: a wrong clock would mark a future occurrence missed
-            // and so keep it from ringing.
-            if ctx.clock_trusted {
-                self.record_expired_occurrence(&alarm, ctx, out);
-            }
+            // `maybe_record_expired_occurrence/2`, on every refresh whatever
+            // the clock quality, as v1.
+            self.record_expired_occurrence(&alarm, ctx, out);
             if !self.alarm(&alarm.id).is_some_and(|current| current.enabled) {
                 continue;
             }
@@ -372,9 +369,11 @@ impl Device {
     pub fn tick(&mut self, ctx: &Context) -> Outcome {
         let mut out = core::mem::take(&mut self.pending);
         self.last_tick_at = Some(seconds(ctx.now));
+        // Settings.init/1 purges and SessionRecovery runs at boot whatever
+        // the clock quality; only Scheduler.tick/1 waits for a trusted clock.
+        self.purge_sessions(ctx, &mut out);
+        self.recover(ctx, &mut out);
         if ctx.clock_trusted {
-            self.purge_sessions(ctx, &mut out);
-            self.recover(ctx, &mut out);
             let now = ctx.now;
             let (due, pending): (Vec<_>, Vec<_>) = core::mem::take(&mut self.schedule)
                 .into_iter()

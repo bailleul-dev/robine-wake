@@ -309,6 +309,22 @@ fn expires_a_stale_active_session_instead_of_replaying_it() {
 }
 
 #[test]
+fn session_recovery_runs_at_boot_whatever_the_clock_quality() {
+    // SessionRecovery is a boot task: it does not wait for ClockQuality.
+    let now = start();
+    let snapshot = with_alarm_id(snapshot_with(
+        &json!({ "local_time": "07:00", "days_of_week": [1] }),
+        json!([{
+            "id": "session-1", "alarm_id": "", "scheduled_for": now, "created_at": now,
+            "started_at": now, "state": "ringing", "snooze_count": 0
+        }]),
+    ));
+    let mut device = Device::restore(platform(true), &snapshot).unwrap();
+    device.tick(&untrusted(now + Duration::seconds(5)));
+    assert!(device.audio().is_some(), "the restored alarm rings before NTP");
+}
+
+#[test]
 fn restores_a_snoozed_session_without_restarting_audio_early() {
     let now = start();
     let snapshot = with_alarm_id(snapshot_with(
@@ -656,4 +672,16 @@ fn scheduler_status_reports_start_failures() {
     assert_eq!(status["last_tick_at"], "2026-01-15T06:01:00Z");
     let sessions = state(&mut device, start())["recent_sessions"].clone();
     assert_eq!(sessions[0]["terminal_reason"], "another_session_active");
+}
+
+#[test]
+fn a_replayed_read_gets_its_first_response_like_command_cache() {
+    let mut device = Device::new(platform(true));
+    let now = start();
+    let read = |device: &mut Device| {
+        device.handle(br#"{"v":1,"id":"read-1","op":"state.get","body":{}}"#, &ctx(now)).0
+    };
+    let first = read(&mut device);
+    command(&mut device, now, "alarm.create", json!({ "local_time": "07:00" }));
+    assert_eq!(read(&mut device), first, "the replay answers the cached state, as v1");
 }
