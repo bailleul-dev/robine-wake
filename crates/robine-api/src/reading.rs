@@ -58,6 +58,29 @@ impl Reading {
         }
     }
 
+    /// Brightness as a share of the reading light, for a light without
+    /// pixels: the fade in, the reading light held, then the sunset, which
+    /// starts from the same light, or the fade out when there is none.
+    pub fn brightness_at(&self, monotonic_ms: u64) -> f32 {
+        let elapsed = monotonic_ms.saturating_sub(self.started_ms);
+        if elapsed >= self.duration_ms {
+            return self.sunset().brightness_at(monotonic_ms);
+        }
+        self.level_at(elapsed)
+    }
+
+    /// Level of the reading light `elapsed` into the reading time: its fade
+    /// in, and its fade out when no sunset follows.
+    fn level_at(&self, elapsed: u64) -> f32 {
+        let left = self.duration_ms - elapsed;
+        let level = (elapsed as f32 / FADE_IN_MS as f32).min(1.0);
+        if self.sunset_ms == 0 {
+            level.min(left as f32 / FADE_OUT_MS as f32)
+        } else {
+            level
+        }
+    }
+
     /// Colour of pixel `index` on a strip of `count` pixels, 0 at the bottom.
     pub fn pixel_at(&self, monotonic_ms: u64, index: usize, count: usize) -> Rgb {
         let elapsed = monotonic_ms.saturating_sub(self.started_ms);
@@ -65,10 +88,7 @@ impl Reading {
             return self.sunset().pixel_at(monotonic_ms, index, count);
         }
         let left = self.duration_ms - elapsed;
-        let mut level = (elapsed as f32 / FADE_IN_MS as f32).min(1.0);
-        if self.sunset_ms == 0 {
-            level = level.min(left as f32 / FADE_OUT_MS as f32);
-        }
+        let level = self.level_at(elapsed);
         let light = self.light_at(index, count, level);
         if left >= BLEND_MS || self.sunset_ms == 0 {
             return light;

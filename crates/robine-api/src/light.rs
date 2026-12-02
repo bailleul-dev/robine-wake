@@ -136,9 +136,22 @@ impl LightScene {
         }
     }
 
+    /// Brightness of the scene as a share of its peak, from 0 (dark) to 1,
+    /// for a light without colour nor pixels: a dimmer. The ceiling is the
+    /// host's, `max_brightness` plays no part.
+    pub fn brightness_at(&self, monotonic_ms: u64) -> f32 {
+        match self {
+            LightScene::Fade(fade) => (fade.level_at(monotonic_ms).brightness / 100.0).clamp(0.0, 1.0),
+            LightScene::Dawn(dawn) => dawn.brightness_at(monotonic_ms),
+            LightScene::Sunset(sunset) => sunset.brightness_at(monotonic_ms),
+            LightScene::Breathing(breathing) => breathing.brightness_at(monotonic_ms),
+            LightScene::Reading(reading) => reading.brightness_at(monotonic_ms),
+        }
+    }
+
     /// How far a program is, and how long it lasts; `None` for a
     /// transition. A breathing session lasts its whole breaths.
-    fn progress(&self, monotonic_ms: u64) -> Option<(u64, u64)> {
+    pub fn progress(&self, monotonic_ms: u64) -> Option<(u64, u64)> {
         let (started_ms, duration_ms) = match self {
             LightScene::Fade(_) => return None,
             LightScene::Dawn(dawn) => (dawn.started_ms, dawn.duration_ms),
@@ -149,7 +162,9 @@ impl LightScene {
         Some((monotonic_ms.saturating_sub(started_ms), duration_ms))
     }
 
-    fn program(&self) -> Option<&'static str> {
+    /// Name of the program, as `light.program` takes it; `None` for a
+    /// transition.
+    pub fn program(&self) -> Option<&'static str> {
         match self {
             LightScene::Fade(_) => None,
             LightScene::Dawn(_) => Some("dawn"),
@@ -174,51 +189,7 @@ impl Device {
     /// `{"program":"off"}`.
     /// The program starts now and runs until the next light command.
     pub(crate) fn start_light_program(&mut self, body: &Map<String, Value>, ctx: &Context) -> Result<Value> {
-        let duration_ms = || {
-            body.get("duration_ms")
-                .and_then(Value::as_u64)
-                .filter(|ms| (1..=MAX_PROGRAM_MS).contains(ms))
-                .ok_or(Error::Code("invalid_duration"))
-        };
-        let started_ms = ctx.monotonic_ms;
-        self.light = match body.get("program").and_then(Value::as_str) {
-            Some("dawn") => Some(LightScene::Dawn(Dawn {
-                started_ms,
-                duration_ms: duration_ms()?,
-                max_brightness: PROGRAM_MAX_BRIGHTNESS,
-            })),
-            Some("sunset") => Some(LightScene::Sunset(Sunset {
-                started_ms,
-                duration_ms: duration_ms()?,
-                max_brightness: PROGRAM_MAX_BRIGHTNESS,
-            })),
-            Some("breathing") => {
-                let cadence = body
-                    .get("cadence")
-                    .and_then(Value::as_str)
-                    .and_then(Cadence::parse)
-                    .ok_or(Error::Code("invalid_cadence"))?;
-                Some(LightScene::Breathing(Breathing {
-                    started_ms,
-                    duration_ms: duration_ms()?,
-                    cadence,
-                }))
-            }
-            Some("reading") => Some(LightScene::Reading(Reading {
-                started_ms,
-                duration_ms: duration_ms()?,
-                sunset_ms: match body.get("sunset_ms") {
-                    None | Some(Value::Null) => DEFAULT_SUNSET_MS,
-                    Some(value) => value
-                        .as_u64()
-                        .filter(|ms| *ms <= MAX_PROGRAM_MS)
-                        .ok_or(Error::Code("invalid_duration"))?,
-                },
-                max_brightness: PROGRAM_MAX_BRIGHTNESS,
-            })),
-            Some("off") => None,
-            _ => return Err(Error::Code("invalid_program")),
-        };
+        self.light = parse_program(body, ctx.monotonic_ms).map_err(Error::Code)?;
         Ok(self.light_status(ctx))
     }
 
@@ -315,6 +286,56 @@ impl Device {
     fn current_light(&self, ctx: &Context) -> LightLevel {
         self.fade().map_or_else(LightLevel::default, |fade| fade.level_at(ctx.monotonic_ms))
     }
+}
+
+/// Reads a `light.program` body into the program it starts at `started_ms`,
+/// `None` for `off`. The error is the code the command answers with:
+/// `invalid_program`, `invalid_duration` or `invalid_cadence`.
+///
+/// A host that drives another light than the strip (a dimmer, through
+/// [`LightScene::brightness_at`]) accepts and refuses the same bodies.
+pub fn parse_program(
+    body: &Map<String, Value>,
+    started_ms: u64,
+) -> core::result::Result<Option<LightScene>, &'static str> {
+    let duration_ms = || {
+        body.get("duration_ms")
+            .and_then(Value::as_u64)
+            .filter(|ms| (1..=MAX_PROGRAM_MS).contains(ms))
+            .ok_or("invalid_duration")
+    };
+    Ok(match body.get("program").and_then(Value::as_str) {
+        Some("dawn") => Some(LightScene::Dawn(Dawn {
+            started_ms,
+            duration_ms: duration_ms()?,
+            max_brightness: PROGRAM_MAX_BRIGHTNESS,
+        })),
+        Some("sunset") => Some(LightScene::Sunset(Sunset {
+            started_ms,
+            duration_ms: duration_ms()?,
+            max_brightness: PROGRAM_MAX_BRIGHTNESS,
+        })),
+        Some("breathing") => {
+            let cadence =
+                body.get("cadence").and_then(Value::as_str).and_then(Cadence::parse).ok_or("invalid_cadence")?;
+            Some(LightScene::Breathing(Breathing {
+                started_ms,
+                duration_ms: duration_ms()?,
+                cadence,
+            }))
+        }
+        Some("reading") => Some(LightScene::Reading(Reading {
+            started_ms,
+            duration_ms: duration_ms()?,
+            sunset_ms: match body.get("sunset_ms") {
+                None | Some(Value::Null) => DEFAULT_SUNSET_MS,
+                Some(value) => value.as_u64().filter(|ms| *ms <= MAX_PROGRAM_MS).ok_or("invalid_duration")?,
+            },
+            max_brightness: PROGRAM_MAX_BRIGHTNESS,
+        })),
+        Some("off") => None,
+        _ => return Err("invalid_program"),
+    })
 }
 
 fn parse_color(value: &Value) -> Option<Rgb> {

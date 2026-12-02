@@ -103,6 +103,17 @@ impl Breathing {
         self.duration_ms.div_ceil(breath_ms) * breath_ms
     }
 
+    /// Fullness of the lungs, from 0 to 1, for a light without pixels; 0
+    /// once the session is over. Empty lungs within the session are a faint
+    /// glow on the strip: the host decides what its light shows at 0.
+    pub fn brightness_at(&self, monotonic_ms: u64) -> f32 {
+        let elapsed = monotonic_ms.saturating_sub(self.started_ms);
+        if elapsed >= self.session_ms() {
+            return 0.0;
+        }
+        self.cadence.fullness_at(elapsed)
+    }
+
     /// Colour of pixel `index` on a strip of `count` pixels.
     pub fn pixel_at(&self, monotonic_ms: u64, index: usize, count: usize) -> Rgb {
         let elapsed = monotonic_ms.saturating_sub(self.started_ms);

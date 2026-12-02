@@ -33,7 +33,8 @@ pub use command::{Extension, ExtensionError, NoExtension};
 pub use dawn::Dawn;
 pub use device::{AudioOutput, Device, SnapshotError};
 pub use light::{
-    Easing, LightFade, LightLevel, LightScene, Rgb, MAX_PROGRAM_MS, MAX_TRANSITION_MS, PROGRAM_MAX_BRIGHTNESS,
+    parse_program, Easing, LightFade, LightLevel, LightScene, Rgb, MAX_PROGRAM_MS, MAX_TRANSITION_MS,
+    PROGRAM_MAX_BRIGHTNESS,
 };
 pub use sounds::Sound;
 pub use reading::Reading;

@@ -38,6 +38,18 @@ impl Sunset {
         (elapsed as f32 / self.duration_ms as f32).min(1.0)
     }
 
+    /// Brightness as a share of the light it starts with, for a light without
+    /// pixels: the dawn's curve backwards, from 1 down to its faint glow,
+    /// then dark. It starts at the host's ceiling itself: the strip's calmer
+    /// start is the strip's, a dimmer's ceiling is already the evening light.
+    pub fn brightness_at(&self, monotonic_ms: u64) -> f32 {
+        let p = self.progress_at(monotonic_ms);
+        if p >= 1.0 {
+            return 0.0;
+        }
+        intensity(1.0 - p)
+    }
+
     /// Colour of pixel `index` on a strip of `count` pixels.
     pub fn pixel_at(&self, monotonic_ms: u64, index: usize, count: usize) -> Rgb {
         let p = self.progress_at(monotonic_ms);
