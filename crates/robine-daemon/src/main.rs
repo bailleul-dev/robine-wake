@@ -8,6 +8,8 @@ mod bluetooth_audio;
 mod breathing;
 mod cli;
 mod clock;
+#[allow(dead_code)]
+mod dimmer_program;
 mod dimmer_settings;
 mod event_log;
 mod events;
