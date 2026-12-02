@@ -24,6 +24,7 @@ mod night_radio;
 mod pi;
 mod port;
 mod rain_dsp;
+mod room_light;
 mod sounds;
 mod sx1276;
 mod speaker;

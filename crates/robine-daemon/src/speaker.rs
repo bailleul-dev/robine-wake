@@ -36,17 +36,6 @@ impl Light for GuideLight {
     }
 }
 
-/// No guide light configured: `{:error, :capability_unavailable}`.
-pub struct NoLight;
-
-impl Light for NoLight {
-    fn program(&self, _body: Value) -> Result<Value, String> {
-        Err("capability_unavailable".into())
-    }
-
-    fn start_program(&self, _body: Value) {}
-}
-
 /// `System.monotonic_time/1` and `DateTime.utc_now/0`.
 pub trait Time {
     fn monotonic_ms(&self) -> u64;

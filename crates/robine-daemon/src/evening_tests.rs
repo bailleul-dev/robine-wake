@@ -10,6 +10,7 @@ use crate::auth::Auth;
 use crate::event_log::EventLog;
 use crate::night_radio::{NightRadio, Rfkill};
 use crate::pi::{self, Evening, Pi};
+use crate::room_light::RoomLight;
 use crate::speaker::fake::{env, FakeLight, FakeSpeaker, FakeTime};
 use crate::v1file::Extra;
 
@@ -25,6 +26,7 @@ struct World {
     evening: Evening,
     speaker: FakeSpeaker,
     light: FakeLight,
+    room: RoomLight,
     time: FakeTime,
     _dir: tempfile::TempDir,
 }
@@ -52,6 +54,7 @@ fn world() -> World {
         evening: Evening::default(),
         speaker: FakeSpeaker::default(),
         light: FakeLight::default(),
+        room: RoomLight::none(),
         time: FakeTime::default(),
         _dir: dir,
     }
@@ -63,7 +66,7 @@ impl World {
         let mut ext = Pi {
             extra: &mut self.extra,
             night_radio: &mut self.night_radio,
-            light: None,
+            light: &self.room,
             status: &self.status,
             clock_trusted: true,
             monotonic_ms: 1_000,

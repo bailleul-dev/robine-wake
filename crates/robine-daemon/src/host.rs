@@ -22,7 +22,8 @@ use crate::events::EventStream;
 use crate::guide_light::GuideLight;
 use crate::night_radio::{self, NightRadio, Rfkill};
 use crate::pi::{self, Evening, Pi};
-use crate::speaker::{Env, Light, NoLight, SinkSpeaker, Time};
+use crate::room_light::RoomLight;
+use crate::speaker::{Env, Light, SinkSpeaker, Time};
 use crate::sounds::Sounds;
 use crate::auth::Auth;
 use crate::event_log::{Attrs, EventLog};
@@ -58,7 +59,7 @@ pub struct Host {
     events: EventStream,
     sounds: Arc<Sounds>,
     audio: Arc<AudioSink>,
-    light: Option<Arc<GuideLight>>,
+    light: RoomLight,
     audio_target: watch::Sender<AudioTarget>,
     started: Instant,
     event_log: EventLog,
@@ -130,7 +131,7 @@ impl Host {
             events,
             sounds,
             audio,
-            light,
+            light: RoomLight::new(light),
             audio_target,
             started: Instant::now(),
             lora: OnceLock::new(),
@@ -181,7 +182,7 @@ impl Host {
             let mut ext = Pi {
                 extra,
                 night_radio,
-                light: self.light.as_ref(),
+                light: &self.light,
                 status: &status,
                 clock_trusted: ctx.clock_trusted,
                 monotonic_ms: ctx.monotonic_ms,
@@ -202,10 +203,7 @@ impl Host {
     fn evening_env(&self) -> Env<'_> {
         Env {
             speaker: &self.speaker,
-            light: match &self.light {
-                Some(light) => &**light as &dyn Light,
-                None => &NoLight,
-            },
+            light: &self.light,
             log: &self.event_log,
             time: self,
             fade_step: crate::speaker::FADE_STEP,
@@ -287,18 +285,18 @@ impl Host {
         self.apply(&mut inner, outcome, &ctx);
     }
 
-    /// `GuideLight.failed/3`: one `guide_light_failed` per outage.
+    /// `GuideLight.failed/3`: one `guide_light_failed` per outage of the
+    /// light in place.
     fn follow_light_link(&self, inner: &mut Inner, ctx: &Context) {
-        let Some(light) = &self.light else { return };
-        let status = light.status();
-        let failing = !status["last_error"].is_null();
-        if failing && !inner.light_failing {
+        let failure = self.light.failure();
+        let failing = failure.is_some();
+        if let Some(failure) = failure.filter(|_| !inner.light_failing) {
             self.event_log.emit(
-                "guide_light_failed",
+                failure.code,
                 Attrs {
-                    source: Some("guide_light"),
+                    source: Some(failure.source),
                     severity: Some("warning"),
-                    payload: json!({ "reason": status["last_error"] }),
+                    payload: json!({ "reason": failure.reason }),
                     ..Attrs::default()
                 },
                 ctx.now,
@@ -359,10 +357,8 @@ impl Host {
         }
         self.follow_audio(inner);
         // WakeSession.start_dawn/2 and light_off/1.
-        if let Some(light) = &self.light {
-            for program in &outcome.light {
-                light.start_program(program.to_json());
-            }
+        for program in &outcome.light {
+            self.light.start_program(program.to_json());
         }
     }
 
@@ -447,7 +443,7 @@ impl Host {
             night_radio,
             storage_error,
             active_session,
-            guide_light: self.light.as_ref().map(|light| light.status()),
+            guide_light: self.light.strip_status(),
             metrics: self.event_log.metrics(),
             authentication: self.auth.status(),
             airplay: self.audio.receiver_status("airplay"),

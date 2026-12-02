@@ -2,14 +2,13 @@
 //! on the Pi): the night radio, the guide light on the ESP32, imported
 //! sounds, breathing and ambience, and the Pi's `state.get` payload.
 
-use std::sync::Arc;
 
 use robine_api::{Context, Device, Extension, ExtensionError, Outcome, STATE_CHANGED};
 use serde_json::{json, Map, Value};
 
 use crate::ambience::{self, LightAmbience};
 use crate::breathing::{self, Breathing};
-use crate::guide_light::GuideLight;
+use crate::room_light::RoomLight;
 use crate::night_radio::{self, NightRadio};
 use crate::speaker::Env;
 use crate::v1file::Extra;
@@ -65,7 +64,7 @@ pub struct Status {
 pub struct Pi<'a> {
     pub extra: &'a mut Extra,
     pub night_radio: &'a mut NightRadio,
-    pub light: Option<&'a Arc<GuideLight>>,
+    pub light: &'a RoomLight,
     pub status: &'a Status,
     pub clock_trusted: bool,
     pub monotonic_ms: u64,
@@ -301,7 +300,7 @@ impl Extension for Pi<'_> {
             .copied()
             // camera_enabled: false on the Pi 3 (config/target.exs).
             .filter(|operation| *operation != "camera.calibrate")
-            .filter(|operation| self.light.is_some() || !LIGHT_OPERATIONS.contains(operation))
+            .filter(|operation| self.light.available() || !LIGHT_OPERATIONS.contains(operation))
             .collect()
     }
 
@@ -317,10 +316,7 @@ impl Extension for Pi<'_> {
             "settings.night_radio.set" => self.set_night_radio(device, body, ctx, out),
             "camera.calibrate" => Err(ExtensionError::Code("capability_unavailable")),
             "light.program" => self.light_program(device, body),
-            "light.get" => match self.light {
-                Some(light) => light_reply(light.request_blocking("light.get", json!({}))),
-                None => Err(ExtensionError::Code("capability_unavailable")),
-            },
+            "light.get" => light_reply(self.light.get()),
             "breathing.start" => self.breathing_start(device, body),
             "breathing.volume" => Self::volume_percent(body).and_then(|volume| {
                 self.evening.breathing.set_volume(&mut self.env, Some(volume)).map_err(ExtensionError::Code)
