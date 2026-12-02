@@ -6,6 +6,7 @@ import gleam/json.{type Json}
 import gleam/option.{type Option}
 import gleam/result
 import robine/alarm.{type Alarm, type Settings}
+import robine/dimmer
 import robine/id.{type Id}
 import robine/level.{type Percent}
 import robine/light
@@ -40,6 +41,14 @@ pub type Command {
   GetLight
   BeginButtonPairing
   RemoveButton(Id(RemoteButton))
+  /// Pairs the Matter dimmer whose label carries this code; the pairing
+  /// then shows in the clock's state.
+  PairDimmer(code: String)
+  CancelDimmerPairing
+  RemoveDimmer
+  /// Holds this share of what the dimmer can do for a few seconds.
+  TestDimmer(percent: Int)
+  SetDimmerCeilings(dimmer.Ceilings)
 }
 
 pub type Reply {
@@ -75,7 +84,8 @@ pub type Refusal {
   RemoteButtonNotPaired
   SmartphoneDismissDisabled
   SmartphoneDismissLocked
-  /// The clock cannot reach the ESP32 that drives the LED strip.
+  /// The clock cannot reach its light: the ESP32 that drives the LED strip,
+  /// or the dimmer that took its place.
   LightUnavailable
   OtherRefusal(code: String)
 }
@@ -112,6 +122,11 @@ pub fn operation(command: Command) -> String {
     SetAmbienceVolume(..) -> "light.ambience.volume"
     BeginButtonPairing -> "remote_button.pairing.begin"
     RemoveButton(..) -> "remote_button.remove"
+    PairDimmer(..) -> "light.dimmer.pair"
+    CancelDimmerPairing -> "light.dimmer.pairing.cancel"
+    RemoveDimmer -> "light.dimmer.remove"
+    TestDimmer(..) -> "light.dimmer.test"
+    SetDimmerCeilings(..) -> "settings.light_dimmer.set"
   }
 }
 
@@ -124,7 +139,9 @@ pub fn body(command: Command) -> Json {
     | ConfirmClock
     | EraseHistory
     | StopBreathing
-    | GetLight -> json.object([])
+    | GetLight
+    | CancelDimmerPairing
+    | RemoveDimmer -> json.object([])
     CreateAlarm(settings) ->
       json.object([#("alarm", alarm.encode(settings, option.None))])
     UpdateAlarm(alarm:, settings:) ->
@@ -164,6 +181,14 @@ pub fn body(command: Command) -> Json {
     BeginButtonPairing -> json.object([#("duration_seconds", json.int(120))])
     RemoveButton(button) ->
       json.object([#("button_id", json.string(id.to_string(button)))])
+    PairDimmer(code) -> json.object([#("code", json.string(code))])
+    TestDimmer(percent) -> json.object([#("percent", json.int(percent))])
+    SetDimmerCeilings(dimmer.Ceilings(sunset:, breathing:, dawn:)) ->
+      json.object([
+        #("sunset_percent", json.int(sunset)),
+        #("breathing_percent", json.int(breathing)),
+        #("dawn_percent", json.int(dawn)),
+      ])
   }
 }
 
@@ -285,7 +310,9 @@ fn describe_refusal(refusal: Refusal) -> String {
     RemoteButtonNotPaired -> "Ce bouton n’est plus associé au réveil."
     SmartphoneDismissDisabled -> "L’arrêt depuis le smartphone est désactivé."
     SmartphoneDismissLocked -> "Ce réglage est verrouillé pendant une alarme."
-    LightUnavailable -> "Le réveil ne joint pas le ruban lumineux."
-    OtherRefusal(code) -> "Le réveil a refusé la commande (" <> code <> ")"
+    LightUnavailable -> "Le réveil ne joint pas sa lumière."
+    OtherRefusal(code) ->
+      dimmer.describe_error(code)
+      |> option.unwrap("Le réveil a refusé la commande (" <> code <> ")")
   }
 }

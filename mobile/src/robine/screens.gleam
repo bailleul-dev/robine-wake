@@ -15,6 +15,7 @@ import robine/alarm.{type Alarm}
 import robine/breathing.{type Breathing, Guided}
 import robine/calendar
 import robine/command
+import robine/dimmer
 import robine/id
 import robine/level
 import robine/light
@@ -1706,6 +1707,158 @@ fn night_radio_bound(
   ])
 }
 
+fn dimmer_card(desktop: Bool) -> Element {
+  native.component("DimmerCard", render_dimmer_card)(desktop)
+}
+
+/// The Matter dimmer: its pairing by the code of its label, then the ceiling
+/// of each light program.
+fn render_dimmer_card(desktop: Bool) -> Element {
+  let state = store.use_app_state()
+  let #(code, set_code) = redraw.use_state("")
+  let dimmer.Dimmer(link:, pairing:, ceilings:, ..) = state.clock.dimmer
+  let paired = dimmer.paired(state.clock.dimmer)
+  let text = fn(color, content) {
+    label([s.font_size(14), s.line_height(20), s.color(color)], content)
+  }
+  let body = case paired, pairing {
+    True, _ -> {
+      let set = fn(ceilings) {
+        ignore(actions.send(command.SetDimmerCeilings(ceilings)))
+      }
+      [
+        case link {
+          dimmer.Unreachable ->
+            text(
+              theme.rose,
+              "Le variateur ne répond pas. La lumière reprendra dès son retour ; l’alarme sonne quoi qu’il arrive.",
+            )
+          dimmer.Connecting -> text(theme.muted, "Connexion au variateur…")
+          _ ->
+            text(
+              theme.muted,
+              "Le variateur est la lumière de la chambre : aube, coucher de soleil, lecture et respiration passent par lui, chacun sous son plafond.",
+            )
+        },
+        dimmer_ceiling(
+          "Coucher de soleil, lecture",
+          ceilings.sunset,
+          state.busy,
+          fn(value) { set(dimmer.Ceilings(..ceilings, sunset: value)) },
+        ),
+        dimmer_ceiling("Respiration", ceilings.breathing, state.busy, fn(value) {
+          set(dimmer.Ceilings(..ceilings, breathing: value))
+        }),
+        dimmer_ceiling("Aube du réveil", ceilings.dawn, state.busy, fn(value) {
+          set(dimmer.Ceilings(..ceilings, dawn: value))
+        }),
+        theme.button("Voir le plafond du soir", fn() {
+          ignore(actions.send(command.TestDimmer(ceilings.sunset)))
+        })
+          |> theme.with_icon("bulb")
+          |> theme.disabled(state.busy || link != dimmer.Reachable)
+          |> theme.render,
+        theme.button("Retirer le variateur", fn() {
+          ignore(actions.send(command.RemoveDimmer))
+        })
+          |> theme.with_icon("trash")
+          |> theme.danger
+          |> theme.disabled(state.busy)
+          |> theme.render,
+      ]
+    }
+    False, dimmer.InProgress(stage) -> [
+      text(theme.text, dimmer.describe_stage(stage)),
+      text(
+        theme.muted,
+        "Gardez le variateur sous tension, près du réveil. La musique Bluetooth est coupée pendant l’association.",
+      ),
+      theme.button("Annuler", fn() {
+        ignore(actions.send(command.CancelDimmerPairing))
+      })
+        |> theme.with_icon("close")
+        |> theme.disabled(state.busy)
+        |> theme.render,
+    ]
+    False, _ -> {
+      let ready = string.trim(code) != ""
+      list.flatten([
+        [
+          text(
+            theme.muted,
+            "Un variateur Matter prend la place du ruban : il joue l’aube, le coucher de soleil et la respiration avec la lampe de la chambre. Saisissez le code de son étiquette, variateur sorti de sa boîte ou remis à zéro.",
+          ),
+        ],
+        case pairing {
+          dimmer.Failed(code) -> [
+            text(
+              theme.rose,
+              dimmer.describe_error(code)
+                |> option.unwrap("L’association a échoué (" <> code <> ")."),
+            ),
+          ]
+          _ -> []
+        },
+        [
+          native.text_input([
+            native.prop("value", code),
+            native.prop("onChangeText", set_code),
+            native.prop("placeholder", "1234-567-8901 ou MT:…"),
+            native.prop("placeholderTextColor", theme.muted),
+            native.prop("autoCapitalize", "characters"),
+            native.prop("autoCorrect", False),
+            native.style(theme.input_style([])),
+          ]),
+          theme.button("Associer le variateur", fn() {
+            ignore(actions.send(command.PairDimmer(string.trim(code))))
+          })
+            |> theme.with_icon("link")
+            |> theme.primary
+            |> theme.disabled(state.busy || !ready)
+            |> theme.render,
+        ],
+      ])
+    }
+  }
+  theme.card(paired, dashboard_card_style(desktop), [
+    column([s.gap(13)], [
+      header(theme.eyebrow("Variateur Matter", theme.lavender), spacer()),
+      ..body
+    ]),
+  ])
+}
+
+/// One ceiling, in percent of what the dimmer can do.
+fn dimmer_ceiling(
+  title: String,
+  percent: Int,
+  busy: Bool,
+  on_change: fn(Int) -> Nil,
+) -> Element {
+  row([s.align_items("center"), s.gap(10)], [
+    label([s.font_size(14), s.color(theme.muted)], title),
+    spacer(),
+    theme.icon_button(
+      "remove",
+      title <> " : moins de lumière",
+      fn() { on_change(dimmer.step(percent, False)) },
+      busy || percent <= 1,
+      theme.moon,
+    ),
+    label(
+      [s.font_size(18), s.font_weight("700"), s.color(theme.text)],
+      int.to_string(percent) <> " %",
+    ),
+    theme.icon_button(
+      "add",
+      title <> " : plus de lumière",
+      fn() { on_change(dimmer.step(percent, True)) },
+      busy || percent >= 100,
+      theme.moon,
+    ),
+  ])
+}
+
 fn api_host(endpoint: Option(String)) -> String {
   case endpoint {
     None -> "À découvrir"
@@ -1851,9 +2004,18 @@ fn render_system_screen(desktop: Bool) -> Element {
       ]),
       smartphone_dismiss_card(state, desktop),
       night_radio_card(state, desktop),
-      remote_button_card(state, desktop),
-      sounds_card(state, desktop),
-      history_card(state, desktop),
+      ..list.append(
+        // Only where the clock can drive a dimmer.
+        case state.clock.dimmer.supported {
+          True -> [dimmer_card(desktop)]
+          False -> []
+        },
+        [
+          remote_button_card(state, desktop),
+          sounds_card(state, desktop),
+          history_card(state, desktop),
+        ],
+      )
     ]),
   ])
 }

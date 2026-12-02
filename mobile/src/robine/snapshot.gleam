@@ -10,6 +10,7 @@ import robine/alarm.{type Alarm}
 import robine/breathing.{type Breathing}
 import robine/calendar
 import robine/decoding.{defaulted, optional}
+import robine/dimmer.{type Dimmer}
 import robine/id.{type Id}
 import robine/light
 import robine/nap.{type Nap}
@@ -27,6 +28,8 @@ pub type Snapshot {
     active_session: Option(Active),
     smartphone_dismiss: SmartphoneDismiss,
     night_radio: NightRadio,
+    /// The Matter dimmer, where the clock can drive one.
+    dimmer: Dimmer,
     breathing: Breathing,
     /// The sound playing along the strip's program.
     ambience: Option(light.Playing),
@@ -95,6 +98,7 @@ pub const empty =
       until: "07:00",
       silenced: False,
     ),
+    dimmer: dimmer.absent,
     breathing: breathing.Resting,
     ambience: None,
     remote: RemoteButtons(pairing: False, buttons: []),
@@ -136,6 +140,7 @@ pub fn decoder() -> Decoder(Snapshot) {
     empty.night_radio,
     night_radio_decoder(),
   )
+  use dimmer <- defaulted("light_dimmer", dimmer.absent, dimmer.decoder())
   use breathing <- defaulted(
     "breathing",
     breathing.Resting,
@@ -157,6 +162,7 @@ pub fn decoder() -> Decoder(Snapshot) {
     active_session: option.flatten(active_session),
     smartphone_dismiss:,
     night_radio:,
+    dimmer:,
     breathing:,
     ambience:,
     remote:,
