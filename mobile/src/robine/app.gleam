@@ -379,12 +379,8 @@ fn global_alarm_controls(session: Active, desktop: Bool) -> Element {
 }
 
 fn error_dialog(message: String) -> Element {
-  native.modal(
-    [
-      native.prop("visible", True),
-      native.prop("transparent", True),
-      native.prop("animationType", "fade"),
-    ],
+  native.transparent_modal(
+    [native.prop("visible", True), native.prop("animationType", "fade")],
     [
       native.view(
         [
@@ -465,43 +461,52 @@ pub fn app(_props: Nil) -> Element {
     #(),
   )
   native.safe_area_provider([
-    native.view(
-      [native.style([s.flex(1), s.background_color(theme.night950)])],
+    native.safe_area_view(
+      [
+        // Android draws under its navigation bar: the tab bar and the
+        // overlays stay above it. iOS lets them reach the bottom edge.
+        native.edges(pick(native.android(), ["bottom"], [])),
+        native.style([s.flex(1), s.background_color(theme.night950)]),
+      ],
       [
         theme.night_background(),
-        native.status_bar_light(),
-        native.view(
-          [
-            native.style([
-              s.flex(1),
-              s.flex_direction(pick(desktop, "row", "column")),
-            ]),
-          ],
-          [
-            native.when(desktop, fn() { desktop_sidebar(state) }),
-            native.safe_area_view(
-              [native.edges(["top"]), native.style([s.flex(1)])],
-              [current_screen(state.tab, desktop)],
-            ),
-          ],
-        ),
-        native.when(!desktop, fn() { tab_bar(state) }),
-        case state.clock.active_session {
-          Some(session) -> global_alarm_controls(session, desktop)
-          None -> native.none()
-        },
-        case state.editor {
-          Some(draft) -> editor.alarm_editor(draft)
-          None -> native.none()
-        },
-        native.when(
-          option.is_some(store.challenged(state)),
-          wake_challenge.wake_challenge,
-        ),
-        case state.failure {
-          Some(failure) -> error_dialog(command.describe(failure))
-          None -> native.none()
-        },
+        // Absolute children ignore the padding of the safe area: this view
+        // is the frame they are placed in.
+        native.view([native.style([s.flex(1)])], [
+          native.status_bar_light(),
+          native.view(
+            [
+              native.style([
+                s.flex(1),
+                s.flex_direction(pick(desktop, "row", "column")),
+              ]),
+            ],
+            [
+              native.when(desktop, fn() { desktop_sidebar(state) }),
+              native.safe_area_view(
+                [native.edges(["top"]), native.style([s.flex(1)])],
+                [current_screen(state.tab, desktop)],
+              ),
+            ],
+          ),
+          native.when(!desktop, fn() { tab_bar(state) }),
+          case state.clock.active_session {
+            Some(session) -> global_alarm_controls(session, desktop)
+            None -> native.none()
+          },
+          case state.editor {
+            Some(draft) -> editor.alarm_editor(draft)
+            None -> native.none()
+          },
+          native.when(
+            option.is_some(store.challenged(state)),
+            wake_challenge.wake_challenge,
+          ),
+          case state.failure {
+            Some(failure) -> error_dialog(command.describe(failure))
+            None -> native.none()
+          },
+        ]),
       ],
     ),
   ])

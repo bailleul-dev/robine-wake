@@ -114,7 +114,7 @@ fn sound_picker(
   sounds: List(Sound),
   on_change: fn(Id(Sound)) -> Nil,
 ) -> Element {
-  row([s.align_items("center"), s.gap(13)], [
+  let badge =
     native.view(
       [
         native.style([
@@ -127,11 +127,13 @@ fn sound_picker(
         ]),
       ],
       [theme.icon(icon, 21, color)],
-    ),
+    )
+  let titles =
     column([s.flex(1)], [
       label([s.font_size(14), s.font_weight("700"), s.color(theme.text)], title),
       label([s.font_size(12), s.color(theme.muted)], detail),
-    ]),
+    ])
+  let choices = fn(width: List(Style)) {
     native.picker(
       [
         native.prop("selectedValue", id.to_string(value)),
@@ -142,11 +144,25 @@ fn sound_picker(
           }
         }),
         native.prop("dropdownIconColor", theme.moon),
-        native.style(theme.picker_style([s.width(180)])),
+        native.style(theme.picker_style(width)),
       ],
       list.map(sounds, fn(sound) { #(id.to_string(sound.id), sound.title) }),
-    ),
-  ])
+    )
+  }
+  case native.android() {
+    // The dropdown of Android needs the whole width to show a title.
+    True ->
+      column([s.gap(10)], [
+        row([s.align_items("center"), s.gap(13)], [badge, titles]),
+        choices([]),
+      ])
+    False ->
+      row([s.align_items("center"), s.gap(13)], [
+        badge,
+        titles,
+        choices([s.width(180)]),
+      ])
+  }
 }
 
 /// Moves the draft to this time; pickers only offer valid hours and minutes.
@@ -165,8 +181,8 @@ fn time_card(draft: Draft, set_draft: SetDraft) -> Element {
   theme.card(True, [], [
     column([s.align_items("center"), s.gap(12)], [
       theme.eyebrow("Quand commence le matin ?", theme.moon),
-      case native.web() {
-        True ->
+      case native.web(), native.android() {
+        True, _ ->
           row([s.align_items("center"), s.gap(8)], [
             number_picker(hour, 24, fn(hour) {
               set_time(set_draft, hour, minute)
@@ -179,7 +195,33 @@ fn time_card(draft: Draft, set_draft: SetDraft) -> Element {
               set_time(set_draft, hour, minute)
             }),
           ])
-        False ->
+        False, True ->
+          // Android has no inline wheel: the time opens the system dialog.
+          native.pressable(
+            [
+              native.role("button"),
+              native.label("Changer l’heure du réveil"),
+              native.on_press(fn() {
+                native.open_time_picker(hour, minute, fn(hour, minute) {
+                  set_time(set_draft, hour, minute)
+                })
+              }),
+              native.style(
+                theme.picker_style([
+                  s.padding_horizontal(28),
+                  s.padding_vertical(10),
+                  s.align_items("center"),
+                ]),
+              ),
+            ],
+            [
+              label(
+                [s.font_size(52), s.font_weight("800"), s.color(theme.moon)],
+                calendar.two_digits(hour) <> ":" <> calendar.two_digits(minute),
+              ),
+            ],
+          )
+        False, False ->
           native.date_time_picker([
             native.prop("value", native.date_at(hour, minute)),
             native.prop("mode", "time"),

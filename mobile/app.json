@@ -34,11 +34,10 @@
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "backgroundColor": "#050726",
+        "foregroundImage": "./assets/android-icon-foreground.png"
       },
+      "backgroundColor": "#090812",
       "predictiveBackGestureEnabled": false,
       "package": "fr.robine.wake"
     },
@@ -47,7 +46,33 @@
         "react-native-ble-plx",
         {
           "isBackgroundEnabled": false,
+          "neverForLocation": true,
           "bluetoothAlwaysPermission": "Robine Wake utilise le Bluetooth pour communiquer directement avec votre réveil."
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "android": {
+            "backgroundColor": "#050726",
+            "image": "./assets/icon.png",
+            "imageWidth": 200
+          }
+        }
+      ],
+      "expo-system-ui",
+      [
+        "expo-navigation-bar",
+        {
+          "enforceContrast": false
         }
       ],
       "@react-native-community/datetimepicker",

@@ -78,9 +78,33 @@ pub fn text_input(props: List(Prop)) -> Element {
   make("text_input", props, [])
 }
 
+/// A modal. Android draws it under the status and navigation bars, in a
+/// window of its own that is white: an opaque modal gets its own safe area
+/// there, on the night of the app.
 pub fn modal(props: List(Prop), children: List(Element)) -> Element {
-  make("modal", props, children)
+  make("modal", props, case android() {
+    True -> [
+      safe_area_provider([
+        safe_area_view(
+          [edges(["top", "bottom"]), prop("style", modal_frame())],
+          children,
+        ),
+      ]),
+    ]
+    False -> children
+  })
 }
+
+/// A modal that lets the screen show through, for a dialog.
+pub fn transparent_modal(
+  props: List(Prop),
+  children: List(Element),
+) -> Element {
+  make("modal", [prop("transparent", True), ..props], children)
+}
+
+@external(javascript, "./native_ffi.mjs", "modal_frame")
+fn modal_frame() -> a
 
 pub fn activity_indicator(props: List(Prop)) -> Element {
   make("activity_indicator", props, [])
@@ -230,6 +254,10 @@ pub fn ios() -> Bool {
   platform_os() == "ios"
 }
 
+pub fn android() -> Bool {
+  platform_os() == "android"
+}
+
 @external(javascript, "./native_ffi.mjs", "use_window_width")
 pub fn use_window_width() -> Int
 
@@ -261,3 +289,11 @@ pub fn date_at(hour: Int, minute: Int) -> Date
 /// The `onChange` of a time picker, called with the hour and minute picked.
 @external(javascript, "./native_ffi.mjs", "on_time_change")
 pub fn on_time_change(callback: fn(Int, Int) -> Nil) -> Prop
+
+/// Opens the time dialog of Android; `on_pick` gets the hour and minute.
+@external(javascript, "./native_ffi.mjs", "open_time_picker")
+pub fn open_time_picker(
+  hour: Int,
+  minute: Int,
+  on_pick: fn(Int, Int) -> Nil,
+) -> Nil

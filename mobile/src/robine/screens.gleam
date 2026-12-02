@@ -1201,7 +1201,7 @@ fn pattern_picker(
   custom: Bool,
   on_change: fn(String) -> Nil,
 ) -> Element {
-  row([s.align_items("center"), s.gap(10)], [
+  picker_row([
     label(
       [s.flex(1), s.font_size(14), s.font_weight("700"), s.color(theme.text)],
       "Rythme",
@@ -1214,7 +1214,7 @@ fn pattern_picker(
         }),
         native.prop("onValueChange", on_change),
         native.prop("dropdownIconColor", theme.moon),
-        native.style(theme.picker_style([s.width(260)])),
+        native.style(theme.picker_style(picker_width(260))),
       ],
       list.append(light.patterns, [#("", "Personnalisé…")]),
     ),
@@ -1386,7 +1386,7 @@ fn ambience_picker(
   sounds: List(sound.Sound),
   set_choice: fn(String) -> Nil,
 ) -> Element {
-  row([s.align_items("center"), s.gap(10)], [
+  picker_row([
     label(
       [s.flex(1), s.font_size(14), s.font_weight("700"), s.color(theme.text)],
       "Ambiance",
@@ -1396,7 +1396,7 @@ fn ambience_picker(
         native.prop("selectedValue", choice),
         native.prop("onValueChange", set_choice),
         native.prop("dropdownIconColor", theme.moon),
-        native.style(theme.picker_style([s.width(200)])),
+        native.style(theme.picker_style(picker_width(200))),
       ],
       [
         #("", "Aucune"),
@@ -2018,4 +2018,20 @@ fn render_system_screen(desktop: Bool) -> Element {
       )
     ]),
   ])
+}
+
+/// A title and its picker: side by side, but one above the other on Android,
+/// whose dropdown needs the whole width to show a choice.
+fn picker_row(children: List(Element)) -> Element {
+  case native.android() {
+    True -> column([s.gap(8)], children)
+    False -> row([s.align_items("center"), s.gap(10)], children)
+  }
+}
+
+fn picker_width(width: Int) -> List(Style) {
+  case native.android() {
+    True -> []
+    False -> [s.width(width)]
+  }
 }

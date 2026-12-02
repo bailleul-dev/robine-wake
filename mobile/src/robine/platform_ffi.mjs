@@ -3,7 +3,7 @@
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { fetch as expoFetch } from "expo/fetch";
-import { AppState, Platform, Settings } from "react-native";
+import { AppState, PermissionsAndroid, Platform, Settings } from "react-native";
 import { BleManager } from "react-native-ble-plx";
 import * as Haptics from "expo-haptics";
 import { Ok, Error } from "../gleam.mjs";
@@ -101,9 +101,35 @@ export function on_app_state(callback) {
 let manager = null;
 const bluetooth = () => (manager ??= new BleManager());
 
+/// Android asks for the Bluetooth permissions when the app runs: scanning and
+/// connecting since Android 12, the location before that.
+async function ble_allowed() {
+  if (Platform.OS !== "android") return true;
+  const { PERMISSIONS, RESULTS } = PermissionsAndroid;
+  const wanted =
+    Platform.Version >= 31
+      ? [PERMISSIONS.BLUETOOTH_SCAN, PERMISSIONS.BLUETOOTH_CONNECT]
+      : [PERMISSIONS.ACCESS_FINE_LOCATION];
+  try {
+    const granted = await PermissionsAndroid.requestMultiple(wanted);
+    return wanted.every((permission) => granted[permission] === RESULTS.GRANTED);
+  } catch {
+    return false;
+  }
+}
+
 export function ble_on_state(callback) {
-  const subscription = bluetooth().onStateChange(callback, true);
-  return () => subscription.remove();
+  let subscription = null;
+  let removed = false;
+  ble_allowed().then((allowed) => {
+    if (removed) return;
+    if (allowed) subscription = bluetooth().onStateChange(callback, true);
+    else callback("Unauthorized");
+  });
+  return () => {
+    removed = true;
+    subscription?.remove();
+  };
 }
 
 export function ble_scan(service, on_device, on_error) {
@@ -119,7 +145,10 @@ export function ble_stop_scan() {
 
 export async function ble_connect(device) {
   try {
-    const connected = await device.connect();
+    // Android starts at 23 bytes per packet, less than a command chunk.
+    const connected = await device.connect(
+      Platform.OS === "android" ? { requestMTU: 247 } : undefined,
+    );
     return new Ok(await connected.discoverAllServicesAndCharacteristics());
   } catch (error) {
     return new Error(message(error, "Connexion Bluetooth impossible"));

@@ -7,13 +7,17 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { LinearGradient } from "expo-linear-gradient";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
+import * as NavigationBar from "expo-navigation-bar";
 import Slider from "@react-native-community/slider";
 import { Picker } from "@react-native-picker/picker";
-import DateTimePicker from "@react-native-community/datetimepicker";
+import DateTimePicker, { DateTimePickerAndroid } from "@react-native-community/datetimepicker";
 import { GlassView } from "expo-glass-effect";
 import { liquid_glass } from "./theme_ffi.mjs";
 
 const swiftUi = liquid_glass ? require("@expo/ui/swift-ui") : null;
+
+// The app is always dark: light buttons in the navigation bar of Android.
+if (RN.Platform.OS === "android") NavigationBar.setStyle("dark");
 
 export function prop(key, value) {
   return [key, value];
@@ -55,6 +59,11 @@ export function style(entries) {
 
 export function pressable_style(render) {
   return ["style", ({ pressed }) => style(render(pressed))[1]];
+}
+
+/// The frame of a modal on Android, in `theme.night950`.
+export function modal_frame() {
+  return { flex: 1, backgroundColor: "#090812" };
 }
 
 export function none() {
@@ -161,4 +170,18 @@ export function on_time_change(callback) {
   return ["onChange", (_event, date) => {
     if (date) callback(date.getHours(), date.getMinutes());
   }];
+}
+
+/// The time dialog of Android; `callback` gets the hour and minute picked,
+/// nothing when the dialog is dismissed.
+export function open_time_picker(hour, minute, callback) {
+  DateTimePickerAndroid.open({
+    value: date_at(hour, minute),
+    mode: "time",
+    display: "spinner",
+    is24Hour: true,
+    onValueChange: (_event, date) => {
+      if (date) callback(date.getHours(), date.getMinutes());
+    },
+  });
 }

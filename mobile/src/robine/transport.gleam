@@ -319,10 +319,15 @@ fn ble_request(
 
 // Endpoint --------------------------------------------------------------------
 
+/// The clock's name on the local network. A phone that was never told where
+/// the clock is tries it there first; Bluetooth takes over if it is not.
+const default_endpoint = "http://robine-wake.local:4000/api/v1/command"
+
 fn load_endpoint() -> Promise(Option(String)) {
   use stored <- promise.map(platform.storage_get(endpoint_storage_key))
   case result.map(stored, string.trim) {
-    Ok("") | Error(Nil) -> legacy_endpoint()
+    Ok("") | Error(Nil) ->
+      legacy_endpoint() |> option.or(Some(default_endpoint))
     Ok(_) -> option.from_result(stored)
   }
 }
