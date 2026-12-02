@@ -9,3 +9,6 @@ CONFIG_I6300ESB_WDT=y
 CONFIG_SOUND=y
 CONFIG_SND=y
 CONFIG_SND_VIRTIO=y
+# Matter (ACC-005) runs over IPv6 link-local: built in, since nothing loads
+# ipv6.ko at boot.
+CONFIG_IPV6=y

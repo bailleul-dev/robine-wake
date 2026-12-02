@@ -13,3 +13,6 @@ CONFIG_USB_NET_CDCETHER=y
 # coldplug (S10mdev) loads Wi-Fi (brcmfmac) and the HAT's sound card with it.
 # The squashfs root is compressed anyway.
 # CONFIG_MODULE_COMPRESS is not set
+# Matter (ACC-005) runs over IPv6 link-local: built in, since nothing loads
+# ipv6.ko at boot.
+CONFIG_IPV6=y
