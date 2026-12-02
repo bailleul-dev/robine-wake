@@ -1,0 +1,318 @@
+//! A minimal Matter controller for one dimmer (ACC-005).
+//!
+//! The Pi is the only controller of the room's dimmer: it commissions it
+//! (over the network, or over Bluetooth LE for a factory-fresh one that must
+//! first be given the Wi-Fi), then drives its Level Control cluster.
+//!
+//! This crate is the only place that names rs-matter's types. The daemon sees
+//! a [`Dimmer`]: a handle on a thread of its own, which never blocks its
+//! caller and whose failures never reach the alarm.
+
+mod actor;
+#[cfg(feature = "ble")]
+mod ble;
+mod store;
+
+use std::net::SocketAddrV6;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// What the dimmer is told (Level Control, endpoint of the pairing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelCommand {
+    /// `MoveToLevelWithOnOff`: `level` (1 to 254) reached in `transition_ds`
+    /// tenths of a second.
+    Move { level: u8, transition_ds: u16 },
+    /// `Off`.
+    Off,
+}
+
+/// How the dimmer to commission is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// The network first, for a dimmer already on it, then Bluetooth LE.
+    Auto,
+    /// Bluetooth LE: a factory-fresh dimmer, given the Wi-Fi network.
+    Ble,
+    /// The network only: a dimmer another controller put in pairing mode.
+    Ip,
+}
+
+/// The Wi-Fi network a dimmer commissioned over Bluetooth LE is given.
+#[derive(Clone)]
+pub struct Wifi {
+    pub ssid: String,
+    pub passphrase: String,
+}
+
+pub struct PairRequest {
+    /// The QR payload (`MT:...`) or the 11 or 21 digit code of the label.
+    pub code: String,
+    pub transport: Transport,
+    pub wifi: Option<Wifi>,
+    /// Where the dimmer is, when the caller knows: mDNS is not asked.
+    pub address: Option<SocketAddrV6>,
+    /// The endpoint of the dimmer that holds Level Control.
+    pub endpoint: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Unpaired,
+    /// Paired, not reached yet since the start.
+    Connecting,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub node_id: u64,
+    pub endpoint: u16,
+    pub min_level: Option<u8>,
+    pub max_level: Option<u8>,
+    pub vendor_id: Option<u16>,
+    pub product_id: Option<u16>,
+}
+
+/// The pairing in progress, or how the last one ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pairing {
+    /// `preparing`, `scanning`, `pase`, `commissioning`, `wifi_sending`,
+    /// `wifi_joining`, `case`, `done` or `failed`.
+    pub stage: &'static str,
+    /// Why it failed, as an error code of the API.
+    pub error: Option<&'static str>,
+    /// What the Matter stack said, for the diagnostics.
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub link: Link,
+    pub device: Option<Device>,
+    /// Level of the last command the dimmer acknowledged, 0 once off.
+    pub level: Option<u8>,
+    pub pairing: Option<Pairing>,
+    /// Why the dimmer is not reached, while it is not.
+    pub last_error: Option<String>,
+}
+
+/// What the owner of the dimmer is told as things happen. Called from the
+/// Matter thread: it must not block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The status changed.
+    Changed,
+    Paired,
+    Removed,
+    PairingFailed(&'static str),
+    /// The dimmer no longer answers.
+    LinkLost(String),
+    LinkBack,
+}
+
+pub struct Config {
+    /// File of the pairing.
+    pub state_path: PathBuf,
+    pub notify: Box<dyn Fn(Event) + Send + Sync>,
+}
+
+/// The setup code is not one of Matter's.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InvalidSetupCode;
+
+/// Whether `code` is a Matter setup code: a QR payload or a manual pairing
+/// code, check digit included.
+pub fn check_setup_code(code: &str) -> Result<(), InvalidSetupCode> {
+    actor::parse_setup_code(code).map(|_| ()).map_err(|_| InvalidSetupCode)
+}
+
+/// Whether this build can commission over Bluetooth LE.
+pub const fn ble_supported() -> bool {
+    cfg!(feature = "ble")
+}
+
+pub(crate) enum Request {
+    Pair(PairRequest),
+    Unpair,
+    /// A command waits in the slot.
+    Command,
+}
+
+pub(crate) struct Shared {
+    pub config: Config,
+    pub status: Mutex<Status>,
+    /// The latest command, not a queue: targets are absolute, an older one
+    /// is of no use once a newer one exists.
+    pub slot: Mutex<Option<LevelCommand>>,
+    pub pairing: AtomicBool,
+    pub cancel: AtomicBool,
+}
+
+impl Shared {
+    pub fn update(&self, change: impl FnOnce(&mut Status)) {
+        let changed = {
+            let mut status = self.status.lock().unwrap();
+            let before = status.clone();
+            change(&mut status);
+            *status != before
+        };
+        if changed {
+            (self.config.notify)(Event::Changed);
+        }
+    }
+
+    pub fn stage(&self, stage: &'static str) {
+        self.update(|status| status.pairing = Some(Pairing { stage, error: None, detail: None }));
+    }
+}
+
+struct Thread {
+    requests: async_channel::Sender<Request>,
+    started: Instant,
+}
+
+/// The room's dimmer. Its Matter stack runs on a thread of its own, started
+/// when there is a pairing to restore or to make.
+pub struct Dimmer {
+    shared: Arc<Shared>,
+    thread: Mutex<Option<Thread>>,
+}
+
+/// A Matter thread that died is not restarted more often than this.
+const RESTART_AFTER: Duration = Duration::from_secs(5);
+
+impl Dimmer {
+    pub fn new(config: Config) -> Dimmer {
+        let stored = store::load(&config.state_path);
+        let status = Status {
+            link: if stored.is_some() { Link::Connecting } else { Link::Unpaired },
+            device: stored.as_ref().map(actor::device_of),
+            level: None,
+            pairing: None,
+            last_error: None,
+        };
+        let paired = stored.is_some();
+        let dimmer = Dimmer {
+            shared: Arc::new(Shared {
+                config,
+                status: Mutex::new(status),
+                slot: Mutex::new(None),
+                pairing: AtomicBool::new(false),
+                cancel: AtomicBool::new(false),
+            }),
+            thread: Mutex::new(None),
+        };
+        if paired {
+            dimmer.request(Request::Command);
+        }
+        dimmer
+    }
+
+    /// Hands `request` to the Matter thread, starting it (again) if needed.
+    fn request(&self, request: Request) -> bool {
+        let mut thread = self.thread.lock().unwrap();
+        if thread.as_ref().is_some_and(|thread| thread.requests.is_closed()) {
+            // It panicked or could not start: its pairing is still on disk.
+            if thread.as_ref().is_some_and(|thread| thread.started.elapsed() < RESTART_AFTER) {
+                return false;
+            }
+            *thread = None;
+        }
+        if thread.is_none() {
+            let (requests, inbox) = async_channel::unbounded();
+            let shared = self.shared.clone();
+            let spawned = std::thread::Builder::new()
+                .name("matter".into())
+                // rs-matter's futures are large and live on this stack.
+                .stack_size(4 * 1024 * 1024)
+                .spawn(move || actor::run(shared, inbox));
+            if spawned.is_err() {
+                return false;
+            }
+            *thread = Some(Thread { requests, started: Instant::now() });
+        }
+        thread.as_ref().is_some_and(|thread| thread.requests.try_send(request).is_ok())
+    }
+
+    pub fn paired(&self) -> bool {
+        self.shared.status.lock().unwrap().link != Link::Unpaired
+    }
+
+    /// Whether the dimmer answered its last command or check.
+    pub fn link_up(&self) -> bool {
+        self.shared.status.lock().unwrap().link == Link::Up
+    }
+
+    pub fn status(&self) -> Status {
+        self.shared.status.lock().unwrap().clone()
+    }
+
+    pub fn pairing(&self) -> bool {
+        self.shared.pairing.load(Ordering::SeqCst)
+    }
+
+    /// Starts a pairing; its progress shows in [`Status::pairing`]. Refused
+    /// with an error code of the API.
+    pub fn pair(&self, mut request: PairRequest) -> Result<(), &'static str> {
+        request.code = request.code.trim().to_string();
+        check_setup_code(&request.code).map_err(|_| "invalid_setup_code")?;
+        if self.paired() {
+            return Err("dimmer_already_paired");
+        }
+        if self.shared.pairing.swap(true, Ordering::SeqCst) {
+            return Err("dimmer_pairing_in_progress");
+        }
+        self.shared.cancel.store(false, Ordering::SeqCst);
+        self.shared.stage("preparing");
+        if self.request(Request::Pair(request)) {
+            Ok(())
+        } else {
+            self.shared.pairing.store(false, Ordering::SeqCst);
+            self.shared.update(|status| {
+                status.pairing = Some(Pairing { stage: "failed", error: Some("dimmer_pairing_failed"), detail: None })
+            });
+            Err("dimmer_pairing_failed")
+        }
+    }
+
+    /// Gives up the pairing in progress, rolling the dimmer back.
+    pub fn cancel_pairing(&self) {
+        if self.pairing() {
+            self.shared.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Forgets the dimmer, telling it so if it can be reached.
+    pub fn unpair(&self) -> Result<(), &'static str> {
+        if !self.paired() {
+            return Err("dimmer_not_paired");
+        }
+        if self.request(Request::Unpair) {
+            return Ok(());
+        }
+        // No Matter thread to tell the dimmer: forgotten on this side at least.
+        store::remove(&self.shared.config.state_path);
+        self.shared.update(|status| {
+            status.link = Link::Unpaired;
+            status.device = None;
+            status.level = None;
+            status.last_error = None;
+        });
+        (self.shared.config.notify)(Event::Removed);
+        Ok(())
+    }
+
+    /// The level the dimmer must go to. Never blocks; a command that cannot
+    /// be delivered is dropped, the next one is an absolute target too.
+    pub fn send(&self, command: LevelCommand) {
+        if !self.paired() {
+            return;
+        }
+        *self.shared.slot.lock().unwrap() = Some(command);
+        self.request(Request::Command);
+    }
+}

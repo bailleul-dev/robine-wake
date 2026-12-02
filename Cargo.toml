@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/robine-core", "crates/robine-ports", "crates/robine-daemon", "crates/robine-api", "crates/robine-airplay", "crates/robine-airplay-bench", "crates/robine-airplayd"]
-exclude = ["firmware"]
+members = ["crates/robine-core", "crates/robine-ports", "crates/robine-daemon", "crates/robine-api", "crates/robine-airplay", "crates/robine-airplay-bench", "crates/robine-airplayd", "crates/robine-matter"]
+exclude = ["firmware", "experimental"]
 
 [profile.release]
 opt-level = "s"
