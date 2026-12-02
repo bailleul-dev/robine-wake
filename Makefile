@@ -123,8 +123,14 @@ deploy: daemon
 		touch /data/dev/enabled && sv restart robine-wake && sv status robine-wake' < $(DAEMON)
 
 # Signed A/B firmware update of a running device (OPS-001, Raspberry Pi).
+# Without --enable-trim: up to 2026-12-02 the fwup of the images passed
+# {start, end} to BLKDISCARD, which takes {start, length}, and formatting the
+# other boot partition erased the logical partition table and the start of a
+# rootfs. Images built before the fix still carry it in robine-update.
 update:
-	ssh $(SSH_OPTS) -p $(SSH_PORT) root@$(HOST) robine-update $(UPDATE_FLAGS) < $(OUT)/images/robine-wake.fw
+	ssh $(SSH_OPTS) -p $(SSH_PORT) root@$(HOST) \
+		'sed "s/ --enable-trim//" /usr/sbin/robine-update > /run/robine-update && sh /run/robine-update $(UPDATE_FLAGS)' \
+		< $(OUT)/images/robine-wake.fw
 
 # The whole card, first install or switch from v1 (Nerves): its partitions
 # differ, so `update` cannot get there. /data is formatted: backup-v1 first.
