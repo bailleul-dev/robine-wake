@@ -11,7 +11,7 @@ OPS=/usr/share/fwup/ops.fw
 DEV=$(fw_printenv -n robine_fw_devpath 2>/dev/null || echo /dev/mmcblk0)
 
 ops() {
-	fwup -q -U --enable-trim -i "$OPS" -d "$DEV" -t "$1"
+	fwup -a -q -U --enable-trim -i "$OPS" -d "$DEV" -t "$1"
 }
 
 slot() {
