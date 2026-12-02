@@ -118,6 +118,11 @@ pub struct Config {
     /// File of the pairing.
     pub state_path: PathBuf,
     pub notify: Box<dyn Fn(Event) + Send + Sync>,
+    /// Brings Bluetooth LE up (`true`) before a dimmer is looked for over
+    /// it, and gives it back (`false`) once that pairing ended; `false` from
+    /// it means there is no Bluetooth LE to be had. Called from the Matter
+    /// thread, which waits for it. `None`: Bluetooth LE is there as it is.
+    pub ble_window: Option<Box<dyn Fn(bool) -> bool + Send + Sync>>,
 }
 
 /// The setup code is not one of Matter's.

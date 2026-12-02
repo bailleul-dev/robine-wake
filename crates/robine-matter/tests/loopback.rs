@@ -56,6 +56,7 @@ fn pairs_drives_restarts_and_forgets_a_dimmer() {
             notify: Box::new(move |event| {
                 let _ = events.send(event);
             }),
+            ble_window: None,
         })
     };
 

@@ -640,7 +640,17 @@ async fn pair<C: Crypto>(
 
     let Some(address) = address else {
         #[cfg(feature = "ble")]
-        return crate::ble::pair(ctx, socket, request, passcode, &filter, btp).await;
+        {
+            let window = ctx.shared.config.ble_window.as_ref();
+            if !window.is_none_or(|window| window(true)) {
+                return Err(Failure::new("ble_unavailable"));
+            }
+            let paired = crate::ble::pair(ctx, socket, request, passcode, &filter, btp).await;
+            if let Some(window) = window {
+                window(false);
+            }
+            return paired;
+        }
         #[cfg(not(feature = "ble"))]
         return Err(Failure::new(if request.transport == Transport::Ble { "ble_unavailable" } else { "dimmer_not_found" }));
     };

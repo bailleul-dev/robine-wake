@@ -9,14 +9,34 @@ use serde_json::{json, Value};
 use crate::dimmer_light::{DimmerEvent, Driver, DriverStatus, Link, PairRequest};
 use crate::dimmer_program::LevelCommand;
 
+/// Bluetooth LE for the time of a pairing: `open(true)` brings BlueZ up,
+/// `open(false)` gives the controller back.
+pub struct BleWindow {
+    pub open: Box<dyn Fn(bool) -> bool + Send + Sync>,
+    /// Whether the board has a Bluetooth controller.
+    pub available: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
 struct MatterDriver {
     dimmer: Dimmer,
+    /// Whether a dimmer can be reached over Bluetooth LE.
+    ble: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// The controller whose pairing lives in `state_path`.
-pub fn start(state_path: PathBuf, notify: Arc<dyn Fn(DimmerEvent) + Send + Sync>) -> Box<dyn Driver> {
+pub fn start(
+    state_path: PathBuf,
+    notify: Arc<dyn Fn(DimmerEvent) + Send + Sync>,
+    window: Option<BleWindow>,
+) -> Box<dyn Driver> {
+    let (open, available) = match window.filter(|_| robine_matter::ble_supported()) {
+        Some(window) => (Some(window.open), Some(window.available)),
+        None => (None, None),
+    };
+    let ble = available;
     let dimmer = Dimmer::new(Config {
         state_path,
+        ble_window: open,
         notify: Box::new(move |event| {
             notify(match event {
                 Event::Paired => DimmerEvent::Paired,
@@ -27,7 +47,13 @@ pub fn start(state_path: PathBuf, notify: Arc<dyn Fn(DimmerEvent) + Send + Sync>
             })
         }),
     });
-    Box::new(MatterDriver { dimmer })
+    Box::new(MatterDriver { dimmer, ble })
+}
+
+impl MatterDriver {
+    fn ble(&self) -> bool {
+        self.ble.as_ref().is_some_and(|available| available())
+    }
 }
 
 impl Driver for MatterDriver {
@@ -68,17 +94,28 @@ impl Driver for MatterDriver {
     }
 
     fn pair(&self, request: PairRequest) -> Result<(), &'static str> {
+        let ble = self.ble();
         let transport = match request.transport {
-            "ble" if !robine_matter::ble_supported() => return Err("ble_unavailable"),
+            "ble" if !ble => return Err("ble_unavailable"),
             "ble" => Transport::Ble,
             "ip" => Transport::Ip,
-            _ if robine_matter::ble_supported() => Transport::Auto,
+            _ if ble => Transport::Auto,
             _ => Transport::Ip,
         };
+        robine_matter::check_setup_code(&request.code).map_err(|_| "invalid_setup_code")?;
+        // A dimmer found over Bluetooth LE is given the network of the Pi,
+        // unless the request names another one.
+        let wifi = match transport {
+            Transport::Ip => None,
+            _ => request.wifi.or_else(crate::wifi_credentials::load),
+        };
+        if wifi.is_none() && transport == Transport::Ble {
+            return Err("wifi_credentials_unavailable");
+        }
         self.dimmer.pair(robine_matter::PairRequest {
             code: request.code,
             transport,
-            wifi: request.wifi.map(|(ssid, passphrase)| Wifi { ssid, passphrase }),
+            wifi: wifi.map(|(ssid, passphrase)| Wifi { ssid, passphrase }),
             address: request.address,
             endpoint: request.endpoint,
         })
@@ -93,7 +130,7 @@ impl Driver for MatterDriver {
     }
 
     fn transports(&self) -> Vec<&'static str> {
-        if robine_matter::ble_supported() {
+        if self.ble() {
             vec!["ip", "ble"]
         } else {
             vec!["ip"]

@@ -38,6 +38,8 @@ mod sx1276;
 mod speaker;
 mod v1file;
 mod watchdog;
+#[cfg_attr(not(feature = "matter"), allow(dead_code))]
+mod wifi_credentials;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -88,7 +90,7 @@ fn target() -> &'static str {
 
 /// `music_receivers`: AirPlay, then Bluetooth, each disabled unless its
 /// `ROBINE_*_ENABLED` flag is set (the Pi's env.board, as v1's target.exs).
-fn music_receivers() -> Vec<Arc<dyn audio::MusicReceiver>> {
+fn music_receivers() -> (Vec<Arc<dyn audio::MusicReceiver>>, Arc<bluetooth_audio::BluetoothAudio>) {
     let airplay = air_play::AirPlay::start(
         air_play::AirPlayConfig::from_env(),
         Box::new(|| !host::ipv4_addresses().is_empty()),
@@ -96,7 +98,8 @@ fn music_receivers() -> Vec<Arc<dyn audio::MusicReceiver>> {
     let bluetooth = bluetooth_audio::BluetoothAudio::start(bluetooth_audio::BluetoothAudioConfig::from_env(
         Box::new(|| AlsaConfig::from_env().device),
     ));
-    vec![Arc::new(airplay), Arc::new(bluetooth)]
+    let bluetooth = Arc::new(bluetooth);
+    (vec![Arc::new(airplay), bluetooth.clone()], bluetooth)
 }
 
 #[tokio::main]
@@ -120,7 +123,8 @@ async fn run_daemon(port: u16) {
         }
         _ => AudioSink::new(),
     };
-    let audio = Arc::new(audio.with_receivers(music_receivers()));
+    let (receivers, bluetooth) = music_receivers();
+    let audio = Arc::new(audio.with_receivers(receivers));
     tokio::spawn(audio.clone().restore_music_level_at_boot());
     let host = Host::new(
         HostConfig {
@@ -134,7 +138,7 @@ async fn run_daemon(port: u16) {
         sounds,
         audio,
         guide_light::GuideLight::from_env(),
-        dimmer_light(&data),
+        dimmer_light(&data, bluetooth),
     );
     host::start_ticker(host.clone());
     lora::start_from_env(&host);
@@ -203,17 +207,32 @@ async fn run_daemon(port: u16) {
 /// The Matter dimmer (ACC-005), when this build drives one. Its pairing lives
 /// beside the daemon's data; `ROBINE_MATTER=off` leaves the strip alone.
 #[cfg(feature = "matter")]
-fn dimmer_light(data: &std::path::Path) -> Option<Arc<dimmer_light::DimmerLight>> {
+fn dimmer_light(
+    data: &std::path::Path,
+    bluetooth: Arc<bluetooth_audio::BluetoothAudio>,
+) -> Option<Arc<dimmer_light::DimmerLight>> {
     if std::env::var("ROBINE_MATTER").as_deref() == Ok("off") {
         return None;
     }
     let state_path = data.with_file_name("robine_wake_matter.json");
+    // A factory-fresh dimmer is paired over Bluetooth LE: BlueZ leaves the
+    // music receiver for a bare LE stack for the time of the pairing.
+    let window = {
+        let (open, available) = (bluetooth.clone(), bluetooth);
+        matter_driver::BleWindow {
+            open: Box::new(move |on| open.le_window(on)),
+            available: Box::new(move || available.adapter_present()),
+        }
+    };
     Some(dimmer_light::DimmerLight::start(dimmer_settings::config(None), |notify| {
-        matter_driver::start(state_path, notify)
+        matter_driver::start(state_path, notify, Some(window))
     }))
 }
 
 #[cfg(not(feature = "matter"))]
-fn dimmer_light(_data: &std::path::Path) -> Option<Arc<dimmer_light::DimmerLight>> {
+fn dimmer_light(
+    _data: &std::path::Path,
+    _bluetooth: Arc<bluetooth_audio::BluetoothAudio>,
+) -> Option<Arc<dimmer_light::DimmerLight>> {
     None
 }

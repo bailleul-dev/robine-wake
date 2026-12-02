@@ -25,6 +25,9 @@ use crate::port::{self, Mailbox, Proc, ProcEvent};
 
 pub const CODECS: [&str; 3] = ["aac", "aptx", "aptx-hd"];
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg_attr(not(feature = "matter"), allow(dead_code))]
+/// BlueZ is restarted when the Matter pairing window opens or closes.
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(20);
 /// `MuonTrap.Daemon`'s `delay_to_sigkill`.
 const DELAY_TO_SIGKILL: Duration = Duration::from_millis(500);
 
@@ -108,6 +111,8 @@ pub struct BluetoothAudioConfig {
     pub bus_poll: Duration,
     pub bus_poll_attempts: u32,
     pub stage_delay: Duration,
+    /// BlueZ configuration of the Matter pairing window (ACC-005).
+    pub matter_config: PathBuf,
     /// `Alsa.output_device/0`, evaluated at each player start.
     pub output_device: Box<dyn Fn() -> String + Send>,
 }
@@ -131,6 +136,7 @@ impl BluetoothAudioConfig {
             bus_poll: Duration::from_millis(100),
             bus_poll_attempts: 50,
             stage_delay: Duration::from_millis(1_000),
+            matter_config: "/etc/bluetooth/main-matter.conf".into(),
             output_device,
         }
     }
@@ -164,12 +170,17 @@ enum Stage {
 enum Next {
     Bluealsa,
     Ready,
+    /// bluetoothd is up for the Matter pairing window: nothing else starts.
+    Window,
 }
 
 enum Msg {
     Suspend(Sender<()>),
     Resume(Sender<()>),
     Status(Sender<Value>),
+    #[cfg_attr(not(feature = "matter"), allow(dead_code))]
+    /// Opens or closes the Matter pairing window; answers once BlueZ is up.
+    Window(bool, Sender<bool>),
     AwaitBus(u64, u32),
     Stage(u64, Next),
     RestartPlayer(u64),
@@ -220,6 +231,24 @@ impl BluetoothAudio {
         if self.call(Msg::Resume).is_none() {
             eprintln!("bluetooth audio: resume did not answer");
         }
+    }
+
+    #[cfg_attr(not(feature = "matter"), allow(dead_code))]
+    /// The Matter pairing window (ACC-005): while it is open, the music
+    /// receiver gives way to a bare BlueZ with Bluetooth LE, no agent and
+    /// nothing discoverable. Opening answers once BlueZ is up, `false` when
+    /// it could not start; closing brings the receiver back if it is enabled.
+    /// It works with the receiver disabled: BlueZ then only runs for the
+    /// window.
+    pub fn le_window(&self, open: bool) -> bool {
+        let (reply, answer) = mpsc::channel();
+        self.tx.send(Msg::Window(open, reply)).is_ok() && answer.recv_timeout(WINDOW_TIMEOUT).unwrap_or(false)
+    }
+
+    #[cfg_attr(not(feature = "matter"), allow(dead_code))]
+    /// Whether the board has a Bluetooth controller.
+    pub fn adapter_present(&self) -> bool {
+        adapter_present(&self.adapters)
     }
 
     /// `BluetoothAudio.status/0`.
@@ -311,6 +340,10 @@ struct Actor {
     restart_timer: Option<u64>,
     next_token: u64,
     reason: Value,
+    /// The Matter pairing window is open.
+    window: bool,
+    /// Who waits for BlueZ to be up in the window.
+    window_ready: Option<Sender<bool>>,
 }
 
 impl Actor {
@@ -327,6 +360,8 @@ impl Actor {
             restart_timer: None,
             next_token: 0,
             reason: Value::Null,
+            window: false,
+            window_ready: None,
         }
     }
 
@@ -353,9 +388,34 @@ impl Actor {
                 Msg::Status(reply) => {
                     let _ = reply.send(self.status());
                 }
+                Msg::Window(true, reply) => {
+                    if self.window {
+                        let _ = reply.send(self.stage == Stage::Running);
+                        continue;
+                    }
+                    eprintln!("bluetooth audio: Matter pairing window opened");
+                    self.stop_stack();
+                    self.restart_timer = None;
+                    self.window = true;
+                    self.window_ready = Some(reply);
+                    self.start_stack();
+                    if self.stage == Stage::Idle {
+                        // BlueZ is not there at all: no window.
+                        self.close_window();
+                    }
+                }
+                Msg::Window(false, reply) => {
+                    if self.window {
+                        eprintln!("bluetooth audio: Matter pairing window closed");
+                        self.stop_stack();
+                        self.close_window();
+                    }
+                    let _ = reply.send(true);
+                }
                 Msg::AwaitBus(generation, attempt) if generation == self.generation => {
                     if self.config.bus_socket.exists() {
-                        self.start_stage(Daemon::Bluetoothd, Next::Bluealsa);
+                        let next = if self.window { Next::Window } else { Next::Bluealsa };
+                        self.start_stage(Daemon::Bluetoothd, next);
                     } else if attempt >= self.config.bus_poll_attempts {
                         self.fail_stack(json!("dbus_socket_timeout"));
                     } else {
@@ -379,6 +439,13 @@ impl Actor {
                             self.maybe_start_player();
                         }
                         Err(reason) => self.fail_stack(reason),
+                    }
+                }
+                Msg::Stage(generation, Next::Window) if generation == self.generation => {
+                    self.stage = Stage::Running;
+                    self.reason = json!("matter_pairing");
+                    if let Some(reply) = self.window_ready.take() {
+                        let _ = reply.send(true);
                     }
                 }
                 Msg::RestartPlayer(generation) if generation == self.generation => {
@@ -449,7 +516,7 @@ impl Actor {
     }
 
     fn start_stack(&mut self) {
-        if !self.config.enabled || self.stage != Stage::Idle {
+        if !(self.config.enabled || self.window) || self.stage != Stage::Idle {
             return;
         }
         if let Some(path) = self.config.executables.missing().map(Path::to_path_buf) {
@@ -495,6 +562,10 @@ impl Actor {
                 executables.dbus_daemon.clone(),
                 vec!["--system".into(), "--nofork".into(), "--nopidfile".into()],
             ),
+            Daemon::Bluetoothd if self.window => (
+                executables.bluetoothd.clone(),
+                vec!["--nodetach".into(), "--configfile".into(), self.config.matter_config.to_string_lossy().into_owned()],
+            ),
             Daemon::Bluetoothd => (executables.bluetoothd.clone(), vec!["--nodetach".into()]),
             Daemon::Bluealsa => (executables.bluealsa.clone(), bluealsa_args()),
         }
@@ -525,7 +596,7 @@ impl Actor {
     }
 
     fn maybe_start_player(&mut self) {
-        if self.stage != Stage::Running || self.suspended || self.player.is_some() {
+        if self.stage != Stage::Running || self.suspended || self.window || self.player.is_some() {
             return;
         }
         let device = (self.config.output_device)();
@@ -551,7 +622,26 @@ impl Actor {
         eprintln!("bluetooth audio: Bluetooth audio receiver stopped: {reason}");
         self.stop_stack();
         self.reason = reason;
-        self.schedule_restart();
+        if self.window {
+            // The pairing fails with it; the receiver comes back.
+            self.close_window();
+        } else {
+            self.schedule_restart();
+        }
+    }
+
+    /// The window is over, or never opened: whoever waits is told, and the
+    /// music receiver starts again if it is enabled.
+    fn close_window(&mut self) {
+        self.window = false;
+        if let Some(reply) = self.window_ready.take() {
+            let _ = reply.send(false);
+        }
+        self.restart_timer = None;
+        if self.reason == json!("matter_pairing") {
+            self.reason = Value::Null;
+        }
+        self.start_stack();
     }
 
     fn stop_stack(&mut self) {
@@ -608,11 +698,15 @@ impl Actor {
         if !self.config.enabled {
             return "disabled";
         }
+        if self.window && self.stage != Stage::Running {
+            return "starting";
+        }
         match self.stage {
             Stage::Starting => "starting",
             Stage::Idle if self.restart_timer.is_some() => "starting",
             Stage::Idle => "unavailable",
             Stage::Running if !adapter_present(&self.config.adapters) => "unavailable",
+            Stage::Running if self.window => "suspended",
             Stage::Running if self.suspended => "suspended",
             Stage::Running if self.player.is_some() => "available",
             Stage::Running => "starting",
@@ -715,6 +809,7 @@ mod tests {
             bus_poll: Duration::from_millis(10),
             bus_poll_attempts: 50,
             stage_delay: Duration::from_millis(20),
+            matter_config: dir.join("main-matter.conf"),
             output_device: Box::new(|| "plughw:0".to_string()),
         }
     }
@@ -797,6 +892,68 @@ mod tests {
         bluetooth.suspend();
         bluetooth.resume();
         assert_eq!(calls(dir.path()), "", "nothing started");
+    }
+
+    #[test]
+    fn the_matter_window_runs_a_bare_bluez_even_with_the_receiver_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fake_stack(dir.path());
+        config.enabled = false;
+        let bluetooth = BluetoothAudio::start(config);
+        assert!(bluetooth.adapter_present());
+
+        assert!(bluetooth.le_window(true));
+        let log = calls(dir.path());
+        assert!(log.contains("dbus-daemon --system"), "{log}");
+        assert!(
+            log.contains(&format!("bluetoothd --nodetach --configfile {}", dir.path().join("main-matter.conf").display())),
+            "{log}"
+        );
+        assert!(!log.contains("bluealsad") && !log.contains("bluetoothctl"), "no receiver, no agent: {log}");
+        let bluetoothd = pid(dir.path(), "bluetoothd").unwrap();
+        assert!(alive(bluetoothd));
+        assert!(bluetooth.le_window(true), "already open");
+
+        assert!(bluetooth.le_window(false));
+        eventually("BlueZ stopped", || !alive(bluetoothd));
+        assert_eq!(bluetooth.status()["state"], "disabled");
+        assert!(!calls(dir.path()).contains("bluealsad"), "the receiver stays off");
+    }
+
+    #[test]
+    fn the_matter_window_suspends_the_receiver_and_gives_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let bluetooth = BluetoothAudio::start(fake_stack(dir.path()));
+        eventually("available", || bluetooth.status()["state"] == "available");
+        let receiver = pid(dir.path(), "bluetoothd").unwrap();
+
+        assert!(bluetooth.le_window(true));
+        assert!(!alive(receiver), "the receiver's BlueZ gave way");
+        assert!(player_pid(dir.path()).is_none_or(|player| !alive(player)));
+        let status = bluetooth.status();
+        assert_eq!(status["state"], "suspended");
+        assert_eq!(status["reason"], "matter_pairing");
+        assert!(calls(dir.path()).contains("--configfile"));
+
+        assert!(bluetooth.le_window(false));
+        eventually("available again", || {
+            let status = bluetooth.status();
+            status["state"] == "available" && status["reason"] == Value::Null
+        });
+        let last_bluetoothd = calls(dir.path()).lines().rfind(|line| line.starts_with("bluetoothd")).unwrap().to_string();
+        assert_eq!(last_bluetoothd, "bluetoothd --nodetach");
+    }
+
+    #[test]
+    fn the_matter_window_does_not_open_without_bluez() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fake_stack(dir.path());
+        config.enabled = false;
+        config.executables.bluetoothd = dir.path().join("no-bluetoothd");
+        let bluetooth = BluetoothAudio::start(config);
+        assert!(!bluetooth.le_window(true));
+        assert!(bluetooth.le_window(false));
+        assert_eq!(bluetooth.status()["state"], "disabled");
     }
 
     #[test]
