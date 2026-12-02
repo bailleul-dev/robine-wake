@@ -8,6 +8,9 @@ de limiter les dépendances réseau et de focaliser le produit sur le réveil au
 hors ligne. Les appels API et commandes relatifs à Hue renvoient l'erreur
 `capability_unavailable`.
 
+Le pilotage local d'une lumière revient par Matter, sans pont ni cloud : voir
+[ACC-005](ACC-005-variateur-matter.md). Philips Hue reste retiré.
+
 ## Héritage v1
 
 Section « Connect Philips Hue » du README v1, `lib/robine_wake/hue.ex`

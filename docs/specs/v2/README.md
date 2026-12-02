@@ -67,6 +67,7 @@ stade : Buildroot d'abord.
 | [ACC-002](accessories/ACC-002-bouton-wifi-esp32.md) | Bouton d'arrêt Wi-Fi ESP32 | P0 | 2 |
 | [ACC-003](accessories/ACC-003-bouton-lora.md) | Bouton d'arrêt LoRa SX1276 | P2 | 4 |
 | [ACC-004](accessories/ACC-004-vibration-lit.md) | Vibration du lit | P2 | 5 |
+| [ACC-005](accessories/ACC-005-variateur-matter.md) | Variateur Matter | P2 | 5 |
 | [API-001](interface/API-001-api-http-locale.md) | API HTTP locale et interface web | P0 | 2 |
 | [API-002](interface/API-002-protocole-commandes-v1.md) | Protocole de commandes v1 | P1 | 2 |
 | [API-003](interface/API-003-mcp.md) | Serveur MCP HTTP | P2 | 4 |

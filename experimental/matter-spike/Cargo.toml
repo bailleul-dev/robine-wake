@@ -1,0 +1,28 @@
+# Throwaway Matter controller spike (ACC-005, step 0). Its own workspace: the
+# root Cargo.lock is not touched and nothing here ships in the image.
+[package]
+name = "matter-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rs-matter = { version = "=0.5.1", default-features = false, features = ["os", "rustcrypto", "log", "zbus"] }
+async-io = { version = "2", default-features = false }
+# rs-matter's timers need a time driver and a timer queue from the binary.
+embassy-time = { version = "0.5", features = ["std"] }
+embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
+env_logger = "0.11"
+futures-lite = "2"
+log = "0.4"
+mdns-sd = "0.21"
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng", "thread_rng"] }
+static_cell = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
