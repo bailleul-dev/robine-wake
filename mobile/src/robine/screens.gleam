@@ -1716,7 +1716,8 @@ fn dimmer_card(desktop: Bool) -> Element {
 fn render_dimmer_card(desktop: Bool) -> Element {
   let state = store.use_app_state()
   let #(code, set_code) = redraw.use_state("")
-  let dimmer.Dimmer(link:, pairing:, ceilings:, ..) = state.clock.dimmer
+  let dimmer.Dimmer(link:, pairing:, ceilings:, percent:, ..) =
+    state.clock.dimmer
   let paired = dimmer.paired(state.clock.dimmer)
   let text = fn(color, content) {
     label([s.font_size(14), s.line_height(20), s.color(color)], content)
@@ -1740,6 +1741,10 @@ fn render_dimmer_card(desktop: Bool) -> Element {
               "Le variateur est la lumière de la chambre : aube, coucher de soleil, lecture et respiration passent par lui, chacun sous son plafond.",
             )
         },
+        dimmer_manual(
+          option.unwrap(percent, 0),
+          state.busy || link != dimmer.Reachable,
+        ),
         dimmer_ceiling(
           "Coucher de soleil, lecture",
           ceilings.sunset,
@@ -1825,6 +1830,46 @@ fn render_dimmer_card(desktop: Bool) -> Element {
       header(theme.eyebrow("Variateur Matter", theme.lavender), spacer()),
       ..body
     ]),
+  ])
+}
+
+/// The lamp by hand: on and off, and how bright, until the next program.
+fn dimmer_manual(percent: Int, disabled: Bool) -> Element {
+  let set = fn(percent) {
+    ignore(actions.send(command.SetDimmerLevel(percent)))
+  }
+  let on = percent > 0
+  row([s.align_items("center"), s.gap(10)], [
+    theme.icon_button(
+      pick(on, "bulb", "bulb-outline"),
+      pick(on, "Éteindre la lampe", "Allumer la lampe"),
+      fn() { set(pick(on, 0, 30)) },
+      disabled,
+      pick(on, theme.lavender, theme.muted),
+    ),
+    label(
+      [s.font_size(14), s.color(theme.muted)],
+      pick(on, "Lampe allumée", "Lampe éteinte"),
+    ),
+    spacer(),
+    theme.icon_button(
+      "remove",
+      "Lampe : moins de lumière",
+      fn() { set(dimmer.manual_step(percent, False)) },
+      disabled || !on,
+      theme.moon,
+    ),
+    label(
+      [s.font_size(18), s.font_weight("700"), s.color(theme.text)],
+      int.to_string(percent) <> " %",
+    ),
+    theme.icon_button(
+      "add",
+      "Lampe : plus de lumière",
+      fn() { set(dimmer.manual_step(percent, True)) },
+      disabled || percent >= 100,
+      theme.moon,
+    ),
   ])
 }
 

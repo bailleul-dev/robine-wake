@@ -47,6 +47,7 @@ pub const OPERATIONS: &[&str] = &[
     "light.dimmer.pairing.cancel",
     "light.dimmer.remove",
     "light.dimmer.test",
+    "light.dimmer.set",
     "remote_button.status",
     "remote_button.pairing.begin",
     "remote_button.pair",
@@ -59,7 +60,7 @@ const LIGHT_OPERATIONS: &[&str] = &["light.program", "light.get", "light.ambienc
 
 /// Offered by a build that drives a Matter dimmer (ACC-005).
 const DIMMER_OPERATIONS: &[&str] =
-    &["light.dimmer.status", "light.dimmer.pair", "light.dimmer.pairing.cancel", "light.dimmer.remove", "light.dimmer.test"];
+    &["light.dimmer.status", "light.dimmer.pair", "light.dimmer.pairing.cancel", "light.dimmer.remove", "light.dimmer.test", "light.dimmer.set"];
 
 /// Everything outside the device the payloads read, gathered by the host.
 pub struct Status {
@@ -211,6 +212,7 @@ impl Pi<'_> {
                 dimmer.remove()
             }
             "light.dimmer.test" => dimmer.test(body),
+            "light.dimmer.set" => dimmer.set(body),
             _ => Ok(()),
         }
         .map_err(ExtensionError::Code)?;

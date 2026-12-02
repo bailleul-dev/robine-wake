@@ -89,12 +89,16 @@ pub enum DimmerEvent {
 
 /// How long `light.dimmer.test` holds its level.
 const TEST_MS: u64 = 10_000;
+/// `test_until` of a level set by hand: held until a program replaces it.
+const HELD: u64 = u64::MAX;
 
 struct State {
     runner: Runner,
     config: Config,
-    /// A level is being tried until then.
+    /// A level is being tried until then, or set by hand ([`HELD`]).
     test_until: Option<u64>,
+    /// The share set by hand with `light.dimmer.set`, 0 for off.
+    manual_percent: Option<u8>,
     /// Something changed: the thread must look again.
     kicked: bool,
 }
@@ -122,7 +126,7 @@ impl DimmerLight {
             });
             DimmerLight {
                 driver: driver(notify),
-                state: Mutex::new(State { runner: Runner::default(), config, test_until: None, kicked: false }),
+                state: Mutex::new(State { runner: Runner::default(), config, test_until: None, manual_percent: None, kicked: false }),
                 wake: Condvar::new(),
                 started: Instant::now(),
                 on_event: OnceLock::new(),
@@ -172,8 +176,10 @@ impl DimmerLight {
             (Link::Unpaired, _) => {
                 state.runner = Runner::default();
                 state.test_until = None;
+                state.manual_percent = None;
                 None
             }
+            (_, Some(HELD)) => None,
             (_, Some(until)) if now < until => Some(until),
             (_, Some(_)) => {
                 state.test_until = None;
@@ -216,7 +222,7 @@ impl DimmerLight {
     /// must stay up for it.
     pub fn busy(&self) -> bool {
         let state = self.state.lock().unwrap();
-        state.test_until.is_some() || state.runner.busy(self.now_ms())
+        state.test_until.is_some_and(|until| until != HELD) || state.runner.busy(self.now_ms())
     }
 
     /// `light_dimmer` of the state, `settings` apart.
@@ -229,6 +235,7 @@ impl DimmerLight {
         dto.insert("pairing".into(), status.pairing);
         dto.insert("device".into(), status.device);
         dto.insert("level".into(), json!(status.level));
+        dto.insert("manual_percent".into(), json!(self.state.lock().unwrap().manual_percent));
         dto
     }
 
@@ -294,11 +301,23 @@ impl DimmerLight {
     /// `light.dimmer.test`: a level to look at for a few seconds, as a share
     /// of everything the dimmer can do, whatever the ceilings.
     pub fn test(&self, body: &Map<String, Value>) -> Result<(), &'static str> {
-        let percent = body
-            .get("percent")
-            .and_then(Value::as_u64)
-            .filter(|percent| (1..=100).contains(percent))
-            .ok_or("invalid_body")? as u8;
+        let percent = percent(body, 1)?;
+        let until = self.now_ms() + TEST_MS;
+        self.hold(percent, until, |state| state.manual_percent = None)
+    }
+
+    /// `light.dimmer.set`: a level set by hand, as a share of everything the
+    /// dimmer can do (0 turns it off). The program in progress stops; the
+    /// level stays until the next program.
+    pub fn set(&self, body: &Map<String, Value>) -> Result<(), &'static str> {
+        let percent = percent(body, 0)?;
+        self.hold(percent, HELD, |state| {
+            state.runner = Runner::default();
+            state.manual_percent = Some(percent);
+        })
+    }
+
+    fn hold(&self, percent: u8, until: u64, then: impl FnOnce(&mut State)) -> Result<(), &'static str> {
         let status = self.driver.status();
         match status.link {
             Link::Unpaired => return Err("dimmer_not_paired"),
@@ -307,8 +326,12 @@ impl DimmerLight {
         }
         let mut state = self.state.lock().unwrap();
         let range = Range::of(status.min_level, status.max_level, &state.config);
-        self.driver.send(LevelCommand::Move { level: range.level(1.0, percent), transition_ds: 5 });
-        state.test_until = Some(self.now_ms() + TEST_MS);
+        self.driver.send(match percent {
+            0 => LevelCommand::Off,
+            percent => LevelCommand::Move { level: range.level(1.0, percent), transition_ds: 5 },
+        });
+        state.test_until = Some(until);
+        then(&mut state);
         state.kicked = true;
         self.wake.notify_all();
         Ok(())
@@ -319,11 +342,20 @@ impl DimmerLight {
         let scene = parse_program(body, self.now_ms()).map_err(|code| format!("rejected:{code}"))?;
         let mut state = self.state.lock().unwrap();
         state.test_until = None;
+        state.manual_percent = None;
         state.runner.start(scene);
         state.kicked = true;
         self.wake.notify_all();
         Ok(())
     }
+}
+
+fn percent(body: &Map<String, Value>, min: u64) -> Result<u8, &'static str> {
+    body.get("percent")
+        .and_then(Value::as_u64)
+        .filter(|percent| (min..=100).contains(percent))
+        .map(|percent| percent as u8)
+        .ok_or("invalid_body")
 }
 
 impl Light for DimmerLight {
@@ -564,6 +596,31 @@ mod tests {
 
         dimmer.set_link(Link::Down);
         assert_eq!(light.test(&body(json!({ "percent": 50 }))), Err("light_unavailable"));
+    }
+
+    #[test]
+    fn a_level_set_by_hand_stays_until_a_program() {
+        let (light, dimmer) = light(Link::Up);
+        assert_eq!(light.set(&body(json!({ "percent": 101 }))), Err("invalid_body"));
+        light.program(json!({ "program": "sunset", "duration_ms": 600_000 })).unwrap();
+        wait_for("the sunset", || !dimmer.sent.lock().unwrap().is_empty());
+
+        light.set(&body(json!({ "percent": 100 }))).unwrap();
+        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::Move { level: 254, transition_ds: 5 }));
+        assert_eq!(light.dto()["manual_percent"], json!(100));
+        assert!(!light.busy());
+        assert_eq!(light.get().unwrap()["program"], Value::Null);
+        // Nothing else is sent: the sunset is over.
+        let sent = dimmer.sent.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(dimmer.sent.lock().unwrap().len(), sent);
+
+        light.set(&body(json!({ "percent": 0 }))).unwrap();
+        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::Off));
+
+        light.program(json!({ "program": "sunset", "duration_ms": 600_000 })).unwrap();
+        assert_eq!(light.dto()["manual_percent"], Value::Null);
+        wait_for("the sunset again", || matches!(dimmer.sent.lock().unwrap().last(), Some(LevelCommand::Move { .. })));
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub type Command {
   RemoveDimmer
   /// Holds this share of what the dimmer can do for a few seconds.
   TestDimmer(percent: Int)
+  /// Sets the lamp by hand, 0 for off, until the next light program.
+  SetDimmerLevel(percent: Int)
   SetDimmerCeilings(dimmer.Ceilings)
 }
 
@@ -126,6 +128,7 @@ pub fn operation(command: Command) -> String {
     CancelDimmerPairing -> "light.dimmer.pairing.cancel"
     RemoveDimmer -> "light.dimmer.remove"
     TestDimmer(..) -> "light.dimmer.test"
+    SetDimmerLevel(..) -> "light.dimmer.set"
     SetDimmerCeilings(..) -> "settings.light_dimmer.set"
   }
 }
@@ -182,7 +185,8 @@ pub fn body(command: Command) -> Json {
     RemoveButton(button) ->
       json.object([#("button_id", json.string(id.to_string(button)))])
     PairDimmer(code) -> json.object([#("code", json.string(code))])
-    TestDimmer(percent) -> json.object([#("percent", json.int(percent))])
+    TestDimmer(percent) | SetDimmerLevel(percent) ->
+      json.object([#("percent", json.int(percent))])
     SetDimmerCeilings(dimmer.Ceilings(sunset:, breathing:, dawn:)) ->
       json.object([
         #("sunset_percent", json.int(sunset)),

@@ -2,6 +2,7 @@
 //// room, once paired with the clock.
 
 import gleam/dynamic/decode.{type Decoder}
+import gleam/int
 import gleam/list
 import gleam/option.{type Option}
 import robine/decoding.{defaulted, optional}
@@ -13,6 +14,9 @@ pub type Dimmer {
     link: Link,
     pairing: Pairing,
     ceilings: Ceilings,
+    /// How bright the lamp is, in percent of what the dimmer can do: the
+    /// level set by hand, else the last one the dimmer acknowledged.
+    percent: Option(Int),
   )
 }
 
@@ -44,6 +48,7 @@ pub const absent =
     link: Unpaired,
     pairing: NoPairing,
     ceilings: Ceilings(sunset: 30, breathing: 10, dawn: 100),
+    percent: option.None,
   )
 
 pub fn paired(dimmer: Dimmer) -> Bool {
@@ -54,6 +59,8 @@ pub fn decoder() -> Decoder(Dimmer) {
   use link <- defaulted("link", "unpaired", decode.string)
   use transports <- defaulted("transports", [], decode.list(decode.string))
   use pairing <- defaulted("pairing", NoPairing, pairing_decoder())
+  use manual <- optional("manual_percent", decode.int)
+  use level <- optional("level", decode.int)
   use ceilings <- defaulted("settings", absent.ceilings, {
     use sunset <- defaulted("sunset_percent", 30, decode.int)
     use breathing <- defaulted("breathing_percent", 10, decode.int)
@@ -71,7 +78,33 @@ pub fn decoder() -> Decoder(Dimmer) {
     link:,
     pairing:,
     ceilings:,
+    percent: option.or(manual, option.map(level, level_percent)),
   ))
+}
+
+/// A Level Control level (0 off, 1 to 254) as a share of what the dimmer
+/// can do.
+pub fn level_percent(level: Int) -> Int {
+  case level {
+    level if level <= 0 -> 0
+    level if level >= 254 -> 100
+    level -> int.max(1, { level * 100 + 127 } / 254)
+  }
+}
+
+/// The next share by hand: 1 % at a time near the bottom, where a powerful
+/// lamp changes most, then 10 % at a time; 0 is off.
+pub fn manual_step(percent: Int, up: Bool) -> Int {
+  let next = case up, percent {
+    True, percent if percent < 5 -> percent + 1
+    True, percent if percent < 10 -> 10
+    True, percent -> percent - percent % 10 + 10
+    False, percent if percent <= 5 -> percent - 1
+    False, percent if percent <= 10 -> 5
+    False, percent if percent % 10 == 0 -> percent - 10
+    False, percent -> percent - percent % 10
+  }
+  int.clamp(next, 0, 100)
 }
 
 /// `null` while no pairing was tried.

@@ -91,6 +91,7 @@ compilé avec `matter` :
 | `light.dimmer.pairing.cancel` | — | Abandonne l'appairage en cours |
 | `light.dimmer.remove` | — | Oublie le variateur ; le ruban reprend la main |
 | `light.dimmer.test` | `percent` (1 à 100) | Tient ce niveau 10 s, hors plafonds |
+| `light.dimmer.set` | `percent` (0 à 100, 0 éteint) | Règle la lampe à la main, hors plafonds ; arrête le programme en cours et tient ce niveau jusqu'au suivant (`manual_percent` dans l'état) |
 | `light.dimmer.status` | — | L'état `light_dimmer` |
 | `settings.light_dimmer.set` | `sunset_percent`, `breathing_percent`, `dawn_percent`, `min_level`, `breathing_style` | Plafonds par programme |
 

@@ -96,3 +96,28 @@ pub fn a_dimmer_refusal_is_told_in_words_test() {
 
 @external(javascript, "../test_ffi.mjs", "read_fixture")
 fn read_fixture(name: String) -> String
+
+pub fn the_lamp_shows_the_level_set_by_hand_else_the_acknowledged_one_test() {
+  let read = fn(dimmer_json) {
+    let assert Ok(clock) =
+      json.parse("{\"light_dimmer\":" <> dimmer_json <> "}", snapshot.decoder())
+    clock.dimmer.percent
+  }
+  assert read("{\"link\":\"up\",\"level\":52}") == Some(20)
+  assert read("{\"link\":\"up\",\"level\":52,\"manual_percent\":25}")
+    == Some(25)
+  assert read("{\"link\":\"up\",\"level\":0}") == Some(0)
+  assert read("{\"link\":\"up\",\"level\":null}") == None
+}
+
+pub fn the_lamp_steps_finely_near_the_bottom_test() {
+  assert dimmer.manual_step(0, True) == 1
+  assert dimmer.manual_step(5, True) == 10
+  assert dimmer.manual_step(10, True) == 20
+  assert dimmer.manual_step(95, True) == 100
+  assert dimmer.manual_step(100, True) == 100
+  assert dimmer.manual_step(20, False) == 10
+  assert dimmer.manual_step(10, False) == 5
+  assert dimmer.manual_step(1, False) == 0
+  assert dimmer.manual_step(0, False) == 0
+}
