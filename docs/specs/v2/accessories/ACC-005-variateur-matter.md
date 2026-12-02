@@ -6,8 +6,10 @@ Implémenté, non validé sur matériel — 2026-12-02. Le firmware contient le
 contrôleur, les programmes, l'appairage par le réseau et par Bluetooth LE. Les
 jalons sans matériel sont passés ; ceux qui demandent le variateur (G2a à G6)
 restent à passer, et l'appairage BLE n'a tourné contre aucun appareil.
-L'application mobile ne propose pas encore la carte du variateur : l'appairage
-se fait par l'API (voir « Essai sur le variateur »).
+L'application mobile a sa carte « Variateur Matter » (saisie du code, étapes
+de l'appairage, plafonds, retrait) dans l'onglet du réveil ; elle compile et
+ses tests passent, mais n'a pas été regardée sur un téléphone. L'appairage se
+fait aussi par l'API (voir « Essai sur le variateur »).
 
 ## Décision
 
@@ -209,6 +211,13 @@ En cas d'échec, `pairing.error` et `pairing.detail` de l'état disent où.
 - La fenêtre BLE ne rend pas proprement la main au récepteur A2DP : `dual`
   permanent dans `main.conf`, avec scan limité à l'appairage.
 - G6 échoue seul : respiration en mode fixe (fondu, palier, fondu).
+
+## Application mobile
+
+`mobile/src/robine/dimmer.gleam` décode `light_dimmer` et porte les messages
+des refus ; la carte n'apparaît que si le réveil annonce au moins un transport
+d'appairage. Le code de l'étiquette se saisit à la main (pas de scan du QR).
+Les plafonds se règlent par pas de 1 % sous 5 %, de 5 % au-dessus.
 
 ## Critères d'acceptation
 

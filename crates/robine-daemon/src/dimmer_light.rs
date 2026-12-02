@@ -11,7 +11,7 @@ use std::net::SocketAddrV6;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use robine_api::parse_program;
+use robine_api::{parse_program, LightScene};
 use serde_json::{json, Map, Value};
 
 use crate::dimmer_program::{LevelCommand, Range, Runner};
@@ -355,9 +355,19 @@ impl Substitute for DimmerLight {
     fn get(&self) -> Result<Value, String> {
         let status = self.driver.status();
         let state = self.state.lock().unwrap();
+        // The fields of the strip's `light.get` that a dimmer has: the
+        // program and where it is, no pixels.
+        let scene = state.runner.scene();
+        let progress = scene.and_then(|scene| scene.progress(self.now_ms()));
         Ok(json!({
             "name": "dimmer",
-            "program": state.runner.scene().and_then(|scene| scene.program()),
+            "program": scene.and_then(|scene| scene.program()),
+            "cadence": match scene {
+                Some(LightScene::Breathing(breathing)) => Some(breathing.cadence.text()),
+                _ => None,
+            },
+            "elapsed_ms": progress.map(|(elapsed, duration)| elapsed.min(duration)),
+            "duration_ms": progress.map(|(_, duration)| duration),
             "level": status.level,
             "link": status.link.as_str(),
         }))
@@ -504,6 +514,8 @@ mod tests {
         let (light, dimmer) = light(Link::Up);
         let reply = light.program(json!({ "program": "sunset", "duration_ms": 600_000 })).unwrap();
         assert_eq!(reply["program"], "sunset");
+        assert_eq!(reply["duration_ms"], 600_000);
+        assert_eq!(reply["cadence"], Value::Null);
         wait_for("the first move", || !dimmer.sent.lock().unwrap().is_empty());
         let ceiling = Range::FULL.ceiling(30);
         assert_eq!(dimmer.sent.lock().unwrap()[0], LevelCommand::Move { level: ceiling, transition_ds: 10 });
