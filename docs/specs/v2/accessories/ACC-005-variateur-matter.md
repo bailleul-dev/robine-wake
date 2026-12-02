@@ -2,9 +2,12 @@
 
 ## Statut
 
-Brouillon — 2026-12-02. Étape 0 (essai go/no-go) en cours : les jalons sans
-matériel sont passés, ceux qui demandent le variateur attendent sa livraison.
-Rien n'est implémenté dans le firmware.
+Implémenté, non validé sur matériel — 2026-12-02. Le firmware contient le
+contrôleur, les programmes, l'appairage par le réseau et par Bluetooth LE. Les
+jalons sans matériel sont passés ; ceux qui demandent le variateur (G2a à G6)
+restent à passer, et l'appairage BLE n'a tourné contre aucun appareil.
+L'application mobile ne propose pas encore la carte du variateur : l'appairage
+se fait par l'API (voir « Essai sur le variateur »).
 
 ## Décision
 
@@ -57,6 +60,63 @@ appaire le variateur lui-même et lui envoie les commandes de niveau.
 - Attestation de l'appareil : acceptée sans vérification, `rs-matter` ne
   sachant pas encore la valider. Le code d'appairage reste la preuve de
   possession.
+- Daemon : `dimmer_program.rs` (courbes vers commandes), `dimmer_light.rs`
+  (lumière de la pièce, opérations), `matter_driver.rs` et
+  `wifi_credentials.rs`. Features Cargo `matter` et `matter-ble` (par défaut) ;
+  le Pi Zero, sans Bluetooth, se compile avec `matter` seul.
+- Appairage persistant : `/data/robine-wake/robine_wake_matter.json` (0600),
+  la fabric du contrôleur et le variateur. Jamais exporté.
+- Bluetooth : pendant un appairage BLE seulement, `bluetoothd` est relancé
+  avec `/etc/bluetooth/main-matter.conf` (`ControllerMode = dual`, sans agent,
+  ni découvrable ni appairable), puis rendu au récepteur A2DP. La musique
+  Bluetooth est coupée pendant cette fenêtre. Le mode `le` strict a été écarté
+  avant essai : il impose de couper puis de rallumer le BR/EDR de la puce
+  combinée, pour un gain nul puisque aucun agent ne tourne.
+- IPv6 : `CONFIG_IPV6=y` dans le noyau (Matter passe par le lien local).
+- Radio nocturne : les radios restent allumées pendant un appairage, tant
+  qu'un programme joue sur le variateur, et dans les trois minutes qui
+  précèdent une alarme (raisons `dimmer_pairing`, `light_program`,
+  `alarm_soon`).
+
+## API
+
+Opérations du protocole de commandes (API-002), offertes par un firmware
+compilé avec `matter` :
+
+| Opération | Corps | Effet |
+|---|---|---|
+| `light.dimmer.pair` | `code` (QR `MT:…` ou code à 11/21 chiffres), `transport` (`auto`, `ble`, `ip`), `wifi` (`ssid`, `passphrase`), `address`, `endpoint` | Répond tout de suite ; l'avancement est dans l'état |
+| `light.dimmer.pairing.cancel` | — | Abandonne l'appairage en cours |
+| `light.dimmer.remove` | — | Oublie le variateur ; le ruban reprend la main |
+| `light.dimmer.test` | `percent` (1 à 100) | Tient ce niveau 10 s, hors plafonds |
+| `light.dimmer.status` | — | L'état `light_dimmer` |
+| `settings.light_dimmer.set` | `sunset_percent`, `breathing_percent`, `dawn_percent`, `min_level`, `breathing_style` | Plafonds par programme |
+
+Seul `code` est requis pour appairer. Avec `auto`, le variateur est cherché
+6 s sur le réseau, puis en Bluetooth LE. Sans champ `wifi`, il reçoit le réseau
+du Pi, lu dans `/data/network/wpa_supplicant.conf` puis
+`/etc/wpa_supplicant.conf`.
+
+État `light_dimmer` : `paired`, `link` (`unpaired`, `connecting`, `up`,
+`down`), `transports`, `pairing` (`stage`, `error`, `detail`), `device`,
+`level`, `settings`. Étapes : `preparing`, `scanning`, `pase`,
+`commissioning`, `wifi_sending`, `wifi_joining`, `case`, `done`, `failed`.
+
+Erreurs : `invalid_setup_code`, `dimmer_not_found`, `dimmer_ambiguous`,
+`pase_failed`, `ble_unavailable`, `wifi_credentials_unavailable`,
+`wifi_network_not_visible`, `wifi_auth_failed`, `wifi_join_failed`,
+`dimmer_pairing_timeout`, `dimmer_pairing_cancelled`, `dimmer_pairing_failed`,
+`dimmer_pairing_in_progress`, `dimmer_already_paired`, `dimmer_not_paired`,
+`wake_session_active`, `light_unavailable`.
+
+Santé : clé `matter_light`. Journal : `matter_light_paired`,
+`matter_light_removed`, `matter_light_failed`.
+
+Écarts avec le plan initial : pas de `ScanNetworks` avant l'envoi du Wi-Fi (le
+variateur répond `NetworkNotFound` à `ConnectNetwork`, rendu en
+`wifi_network_not_visible`) ; pas de refus `bluetooth_audio_streaming` (le
+daemon ne sait pas si un flux joue, la fenêtre BLE coupe la musique) ; pas de
+réglage `switch_on_percent`.
 
 ## Exigences
 
@@ -105,9 +165,39 @@ L'essai est dans `experimental/matter-spike/`. Aucun code du firmware n'est
   phases (`CommissionResult::pase_session_id`), ce qui permet les appels
   `NetworkCommissioning` ; `rs-matter` accepte les adresses résolues par un
   autre mDNS (`try_deposit_mdns_resolve`).
+- **Daemon** (mesuré après implémentation) : 4,10 Mo → 5,87 Mo pour le Pi 3
+  avec `matter` et `matter-ble` (+1,77 Mo, sous le budget de 2,5 Mo) ; 4,56 Mo
+  pour le Pi Zero avec `matter` seul.
+- **Bout en bout sur la machine de développement** : le daemon appaire
+  l'exemple `dimmable_light` par `light.dimmer.pair`, joue un coucher de soleil
+  et une respiration sous leurs plafonds, retrouve l'appareil après un
+  redémarrage, puis le retire. Test `crates/robine-matter/tests/loopback.rs`.
 - **Non vérifié** : le chemin BLE compile et se lie mais n'a tourné contre
-  aucun appareil. Le contrôleur et l'appareil de G1 sont tous deux `rs-matter` :
+  aucun appareil. La fenêtre BLE n'a tourné que contre un faux BlueZ. Le
+  contrôleur et l'appareil de G1 sont tous deux `rs-matter` :
   l'interopérabilité avec un appareil commercial reste à prouver (G2a).
+
+### Essai sur le variateur
+
+Il faut une image complète (`make image BOARD=rpi3` puis `make update`) :
+`make deploy` ne remplace que le daemon, sans l'IPv6 du noyau ni
+`main-matter.conf`.
+
+```sh
+# Appairer depuis l'état d'usine (BLE, Wi-Fi du Pi)
+curl -X POST http://robine-wake.local:4000/api/v1/command -H 'content-type: application/json' \
+  -d '{"v":1,"op":"light.dimmer.pair","body":{"code":"CODE-DE-L-ETIQUETTE"}}'
+# Suivre l'appairage
+curl -X POST http://robine-wake.local:4000/api/v1/command -H 'content-type: application/json' \
+  -d '{"v":1,"op":"light.dimmer.status","body":{}}'
+# Essayer un niveau, puis un programme
+curl -X POST http://robine-wake.local:4000/api/v1/command -H 'content-type: application/json' \
+  -d '{"v":1,"op":"light.dimmer.test","body":{"percent":20}}'
+curl -X POST http://robine-wake.local:4000/api/v1/command -H 'content-type: application/json' \
+  -d '{"v":1,"op":"light.program","body":{"program":"sunset","duration_ms":600000}}'
+```
+
+En cas d'échec, `pairing.error` et `pairing.detail` de l'état disent où.
 
 ### Replis
 
@@ -116,8 +206,8 @@ L'essai est dans `experimental/matter-spike/`. Aucun code du firmware n'est
 - `rs-matter` échoue contre le variateur : corriger, ou essayer sa branche
   `main`. Il n'existe pas d'autre contrôleur en Rust pur (`matter-controller`
   dépend de `ring`, `btleplug` de libdbus).
-- La bascule de BlueZ en mode `le` échoue sur le Pi : `dual` permanent, avec
-  appairage BLE fermé et scan limité à la fenêtre.
+- La fenêtre BLE ne rend pas proprement la main au récepteur A2DP : `dual`
+  permanent dans `main.conf`, avec scan limité à l'appairage.
 - G6 échoue seul : respiration en mode fixe (fondu, palier, fondu).
 
 ## Critères d'acceptation
@@ -136,5 +226,7 @@ L'essai est dans `experimental/matter-spike/`. Aucun code du firmware n'est
 - Le MINI-DIM s'annonce-t-il en BLE depuis l'état d'usine avec le code de son
   étiquette, et combien de temps ?
 - Quel est son niveau minimum stable avec la lampe réelle ?
-- La bascule de `bluetoothd` en mode `le` puis le retour sont-ils propres sur la
-  puce combinée du Pi ?
+- Le redémarrage de `bluetoothd` pour la fenêtre BLE, puis le retour au
+  récepteur A2DP, sont-ils propres sur la puce combinée du Pi ?
+- Le variateur rouvre-t-il son appairage après `light.dimmer.remove`, ou
+  faut-il le réinitialiser à la main ?
