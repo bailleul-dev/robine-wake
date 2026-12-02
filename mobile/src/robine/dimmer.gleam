@@ -17,7 +17,14 @@ pub type Dimmer {
     /// How bright the lamp is, in percent of what the dimmer can do: the
     /// level set by hand, else the last one the dimmer acknowledged.
     percent: Option(Int),
+    /// What the lamp turns on at from its own switch: the reading light in
+    /// the evening, everything in the day.
+    switch: Switch,
   )
+}
+
+pub type Switch {
+  Switch(evening_start: String, evening_end: String, now_percent: Int)
 }
 
 pub type Link {
@@ -49,6 +56,11 @@ pub const absent =
     pairing: NoPairing,
     ceilings: Ceilings(sunset: 30, breathing: 10, dawn: 100),
     percent: option.None,
+    switch: Switch(
+      evening_start: "19:00",
+      evening_end: "07:00",
+      now_percent: 100,
+    ),
   )
 
 pub fn paired(dimmer: Dimmer) -> Bool {
@@ -61,6 +73,16 @@ pub fn decoder() -> Decoder(Dimmer) {
   use pairing <- defaulted("pairing", NoPairing, pairing_decoder())
   use manual <- optional("manual_percent", decode.int)
   use level <- optional("level", decode.int)
+  use now_percent <- defaulted("switch_percent", 100, decode.int)
+  use #(evening_start, evening_end) <- defaulted(
+    "settings",
+    #("19:00", "07:00"),
+    {
+      use start <- defaulted("evening_start", "19:00", decode.string)
+      use end <- defaulted("evening_end", "07:00", decode.string)
+      decode.success(#(start, end))
+    },
+  )
   use ceilings <- defaulted("settings", absent.ceilings, {
     use sunset <- defaulted("sunset_percent", 30, decode.int)
     use breathing <- defaulted("breathing_percent", 10, decode.int)
@@ -79,6 +101,7 @@ pub fn decoder() -> Decoder(Dimmer) {
     pairing:,
     ceilings:,
     percent: option.or(manual, option.map(level, level_percent)),
+    switch: Switch(evening_start:, evening_end:, now_percent:),
   ))
 }
 

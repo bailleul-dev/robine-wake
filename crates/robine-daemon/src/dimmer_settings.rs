@@ -5,6 +5,8 @@
 //! The ceilings are applied by the Pi, on every command it sends: a Matter
 //! dimmer's own `MaxLevel` cannot be written.
 
+use chrono::{DateTime, NaiveTime, Timelike, Utc};
+use chrono_tz::Tz;
 use serde_json::{json, Map, Value};
 
 /// How the breathing shows on the dimmer.
@@ -40,6 +42,40 @@ pub struct Config {
     /// `MinLevel` is too optimistic for it.
     pub min_level: Option<u8>,
     pub breathing_style: BreathingStyle,
+    /// From when the lamp turned on by its own switch takes the reading
+    /// light's level, `sunset_percent`, rather than all of it.
+    pub evening_start: NaiveTime,
+    /// Until when, the next morning.
+    pub evening_end: NaiveTime,
+    pub timezone: Tz,
+}
+
+impl Config {
+    /// What the lamp turns on at from its own switch, in percent: the
+    /// reading light in the evening, everything in the day.
+    pub fn switch_percent(&self, now: DateTime<Utc>) -> u8 {
+        let local = now.with_timezone(&self.timezone).time();
+        let time = NaiveTime::from_hms_opt(local.hour(), local.minute(), local.second()).unwrap_or(local);
+        let (start, end) = (self.evening_start, self.evening_end);
+        let evening = if start < end { time >= start && time < end } else { time >= start || time < end };
+        if evening {
+            self.sunset_percent
+        } else {
+            100
+        }
+    }
+}
+
+fn clock_time(value: Option<&Value>) -> Option<NaiveTime> {
+    let (hour, minute) = value?.as_str()?.split_once(':')?;
+    if hour.len() != 2 || minute.len() != 2 {
+        return None;
+    }
+    NaiveTime::from_hms_opt(hour.parse().ok()?, minute.parse().ok()?, 0)
+}
+
+fn timezone(value: Option<&Value>) -> Option<Tz> {
+    value?.as_str()?.parse().ok()
 }
 
 const PERCENTS: [&str; 3] = ["sunset_percent", "breathing_percent", "dawn_percent"];
@@ -51,6 +87,9 @@ fn defaults() -> Map<String, Value> {
     map.insert("dawn_percent".into(), json!(100));
     map.insert("min_level".into(), Value::Null);
     map.insert("breathing_style".into(), json!("pulse"));
+    map.insert("evening_start".into(), json!("19:00"));
+    map.insert("evening_end".into(), json!("07:00"));
+    map.insert("timezone".into(), json!("Europe/Paris"));
     map
 }
 
@@ -90,6 +129,13 @@ pub fn config(stored: Option<&Value>) -> Config {
             .and_then(Value::as_str)
             .and_then(BreathingStyle::parse)
             .unwrap_or(BreathingStyle::Pulse),
+            evening_start: clock_time(map.get("evening_start"))
+                .or_else(|| clock_time(default.get("evening_start")))
+                .unwrap_or_default(),
+            evening_end: clock_time(map.get("evening_end"))
+                .or_else(|| clock_time(default.get("evening_end")))
+                .unwrap_or_default(),
+            timezone: timezone(map.get("timezone")).unwrap_or(chrono_tz::Europe::Paris),
     }
 }
 
@@ -97,7 +143,7 @@ pub fn config(stored: Option<&Value>) -> Config {
 /// object to store, or field errors.
 pub fn update(stored: Option<&Value>, attrs: &Map<String, Value>) -> Result<Value, Map<String, Value>> {
     let mut updated = merged(stored);
-    for key in PERCENTS.into_iter().chain(["min_level", "breathing_style"]) {
+    for key in PERCENTS.into_iter().chain(["min_level", "breathing_style", "evening_start", "evening_end", "timezone"]) {
         if let Some(value) = attrs.get(key) {
             updated.insert(key.into(), value.clone());
         }
@@ -113,6 +159,17 @@ pub fn update(stored: Option<&Value>, attrs: &Map<String, Value>) -> Result<Valu
     }
     if updated.get("breathing_style").and_then(Value::as_str).and_then(BreathingStyle::parse).is_none() {
         errors.insert("breathing_style".into(), json!("must be pulse or steady"));
+    }
+    for key in ["evening_start", "evening_end"] {
+        if clock_time(updated.get(key)).is_none() {
+            errors.insert(key.into(), json!("must be HH:MM"));
+        }
+    }
+    if !errors.contains_key("evening_end") && updated.get("evening_start") == updated.get("evening_end") {
+        errors.insert("evening_end".into(), json!("must differ from evening_start"));
+    }
+    if timezone(updated.get("timezone")).is_none() {
+        errors.insert("timezone".into(), json!("must be an IANA time zone"));
     }
     if errors.is_empty() {
         Ok(Value::Object(updated))
@@ -133,6 +190,9 @@ pub fn dto(stored: Option<&Value>) -> Value {
             BreathingStyle::Pulse => "pulse",
             BreathingStyle::Steady => "steady",
         },
+        "evening_start": config.evening_start.format("%H:%M").to_string(),
+        "evening_end": config.evening_end.format("%H:%M").to_string(),
+        "timezone": config.timezone.name(),
     })
 }
 
@@ -154,8 +214,45 @@ mod tests {
                 dawn_percent: 100,
                 min_level: None,
                 breathing_style: BreathingStyle::Pulse,
+                evening_start: NaiveTime::from_hms_opt(19, 0, 0).unwrap(),
+                evening_end: NaiveTime::from_hms_opt(7, 0, 0).unwrap(),
+                timezone: chrono_tz::Europe::Paris,
             }
         );
+    }
+
+    #[test]
+    fn the_switch_turns_the_lamp_on_at_the_reading_level_in_the_evening_only() {
+        use chrono::TimeZone;
+        let paris = |hour, minute| {
+            chrono_tz::Europe::Paris.with_ymd_and_hms(2026, 12, 2, hour, minute, 0).unwrap().with_timezone(&Utc)
+        };
+        let config = config(None);
+        assert_eq!(config.switch_percent(paris(18, 59)), 100);
+        assert_eq!(config.switch_percent(paris(19, 0)), 30);
+        assert_eq!(config.switch_percent(paris(23, 30)), 30);
+        assert_eq!(config.switch_percent(paris(6, 59)), 30);
+        assert_eq!(config.switch_percent(paris(7, 0)), 100);
+        assert_eq!(config.switch_percent(paris(12, 0)), 100);
+
+        // A window that does not span midnight.
+        let stored = update(None, &attrs(json!({ "evening_start": "13:00", "evening_end": "14:00", "sunset_percent": 12 }))).unwrap();
+        let config = super::config(Some(&stored));
+        assert_eq!(config.switch_percent(paris(13, 30)), 12);
+        assert_eq!(config.switch_percent(paris(20, 0)), 100);
+    }
+
+    #[test]
+    fn refuses_an_evening_that_is_not_one() {
+        for (body, field) in [
+            (json!({ "evening_start": "7h" }), "evening_start"),
+            (json!({ "evening_end": "25:00" }), "evening_end"),
+            (json!({ "evening_start": "07:00" }), "evening_end"),
+            (json!({ "timezone": "Mars/Olympus" }), "timezone"),
+        ] {
+            let errors = update(None, &attrs(body.clone())).unwrap_err();
+            assert_eq!(errors.keys().collect::<Vec<_>>(), vec![field], "{body}");
+        }
     }
 
     #[test]
@@ -170,6 +267,9 @@ mod tests {
                 "dawn_percent": 100,
                 "min_level": 12,
                 "breathing_style": "steady",
+                "evening_start": "19:00",
+                "evening_end": "07:00",
+                "timezone": "Europe/Paris",
             })
         );
         let cleared = update(Some(&stored), &attrs(json!({ "min_level": null }))).unwrap();

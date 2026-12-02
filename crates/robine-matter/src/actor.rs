@@ -324,6 +324,8 @@ async fn operate<C: Crypto>(
                 }
                 Either::First(Ok(Request::Command)) => match ctx.shared.slot.lock().unwrap().take() {
                     Some(command) => Some(command),
+                    // Only an `OnLevel` to write: the check below does it.
+                    None if ctx.shared.on_level.lock().unwrap().owed().is_some() => None,
                     None => continue,
                 },
                 Either::Second(()) => None,
@@ -334,7 +336,7 @@ async fn operate<C: Crypto>(
         let delivered = answered(deliver(ctx, active, command)).await;
         let was = ctx.shared.status.lock().unwrap().link;
         match delivered {
-            Ok(()) => {
+            Ok(seen) => {
                 failures = 0;
                 check_at = Instant::now() + CHECK_EVERY;
                 ctx.shared.update(|status| {
@@ -343,11 +345,20 @@ async fn operate<C: Crypto>(
                     match command {
                         Some(LevelCommand::Move { level, .. }) => status.level = Some(level),
                         Some(LevelCommand::Off) => status.level = Some(0),
-                        None => {}
+                        Some(LevelCommand::On) => status.level = None,
+                        // What the dimmer says it is at, its own switch included.
+                        None => status.level = seen.or(status.level),
                     }
                 });
                 if was == Link::Down {
                     (ctx.shared.config.notify)(Event::LinkBack);
+                }
+                let owed = ctx.shared.on_level.lock().unwrap().owed();
+                if let Some(level) = owed {
+                    // Retried with the next check if the dimmer does not take it.
+                    if answered(write_on_level(ctx, active, level)).await.is_ok() {
+                        ctx.shared.on_level.lock().unwrap().written = Some(level);
+                    }
                 }
             }
             Err(error) => {
@@ -371,8 +382,13 @@ async fn operate<C: Crypto>(
     }
 }
 
-/// One command, or the check that the dimmer still answers.
-async fn deliver<C: Crypto>(ctx: &Ctx<'_, C>, active: &Active, command: Option<LevelCommand>) -> Result<(), Error> {
+/// One command, or the check that the dimmer still answers, which reads
+/// where it is: 0 when off.
+async fn deliver<C: Crypto>(
+    ctx: &Ctx<'_, C>,
+    active: &Active,
+    command: Option<LevelCommand>,
+) -> Result<Option<u8>, Error> {
     let endpoint = active.stored.endpoint;
     let exchange = Exchange::initiate(ctx.matter, ctx.crypto, active.fab_idx, active.stored.node_id).await?;
     match command {
@@ -388,10 +404,28 @@ async fn deliver<C: Crypto>(ctx: &Ctx<'_, C>, active: &Active, command: Option<L
                         .end()
                 })
                 .await
+                .map(|()| None)
         }
-        Some(LevelCommand::Off) => exchange.on_off().off(endpoint).await,
-        None => exchange.level_control().current_level_read(endpoint).await.map(|_| ()),
+        Some(LevelCommand::Off) => exchange.on_off().off(endpoint).await.map(|()| None),
+        Some(LevelCommand::On) => exchange.on_off().on(endpoint).await.map(|()| None),
+        None => {
+            let level = exchange.level_control().current_level_read(endpoint).await?;
+            let on = Exchange::initiate(ctx.matter, ctx.crypto, active.fab_idx, active.stored.node_id)
+                .await?
+                .on_off()
+                .on_off_read(endpoint)
+                .await?;
+            Ok(Some(if on { level.into_option().unwrap_or(0) } else { 0 }))
+        }
     }
+}
+
+async fn write_on_level<C: Crypto>(ctx: &Ctx<'_, C>, active: &Active, level: u8) -> Result<(), Error> {
+    Exchange::initiate(ctx.matter, ctx.crypto, active.fab_idx, active.stored.node_id)
+        .await?
+        .level_control()
+        .on_level_write(active.stored.endpoint, Nullable::some(level))
+        .await
 }
 
 /// Tells the dimmer to drop our fabric if it answers, then forgets it here.

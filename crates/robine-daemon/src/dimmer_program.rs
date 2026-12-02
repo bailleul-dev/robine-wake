@@ -27,6 +27,8 @@ pub enum LevelCommand {
     Move { level: u8, transition_ds: u16 },
     /// `Off`.
     Off,
+    /// `On`: the dimmer goes to its `OnLevel`, as with its own switch.
+    On,
 }
 
 /// The levels the dimmer accepts: its `MinLevel` (or the setting that
@@ -330,7 +332,7 @@ mod tests {
         sent.iter()
             .filter_map(|(_, command)| match command {
                 LevelCommand::Move { level, .. } => Some(*level),
-                LevelCommand::Off => None,
+                LevelCommand::Off | LevelCommand::On => None,
             })
             .collect()
     }

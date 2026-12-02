@@ -71,6 +71,9 @@ pub trait Driver: Send + Sync {
     fn status(&self) -> DriverStatus;
     /// Never blocks; the latest command wins.
     fn send(&self, command: LevelCommand);
+    /// The level the dimmer turns on at from its own switch. Never blocks;
+    /// written once, and again whenever it changes or the link comes back.
+    fn set_on_level(&self, level: u8);
     fn pair(&self, request: PairRequest) -> Result<(), &'static str>;
     fn cancel_pairing(&self);
     fn unpair(&self) -> Result<(), &'static str>;
@@ -91,6 +94,9 @@ pub enum DimmerEvent {
 const TEST_MS: u64 = 10_000;
 /// `test_until` of a level set by hand: held until a program replaces it.
 const HELD: u64 = u64::MAX;
+/// How often the level of the switch is looked at again: the evening starts
+/// and ends within this.
+const SWITCH_EVERY: Duration = Duration::from_secs(60);
 
 struct State {
     runner: Runner,
@@ -172,6 +178,11 @@ impl DimmerLight {
         let status = self.driver.status();
         let mut state = self.state.lock().unwrap();
         let now = self.now_ms();
+        if status.link != Link::Unpaired {
+            let range = Range::of(status.min_level, status.max_level, &state.config);
+            let percent = state.config.switch_percent(chrono::Utc::now());
+            self.driver.set_on_level(range.level(1.0, percent));
+        }
         let wake = match (status.link, state.test_until) {
             (Link::Unpaired, _) => {
                 state.runner = Runner::default();
@@ -198,6 +209,7 @@ impl DimmerLight {
         };
         if !state.kicked {
             let sleep = wake.map_or(Duration::from_secs(3_600), |wake| Duration::from_millis(wake.saturating_sub(now)));
+            let sleep = if status.link == Link::Unpaired { sleep } else { sleep.min(SWITCH_EVERY) };
             if !sleep.is_zero() {
                 state = self.wake.wait_timeout(state, sleep).unwrap().0;
             }
@@ -235,7 +247,10 @@ impl DimmerLight {
         dto.insert("pairing".into(), status.pairing);
         dto.insert("device".into(), status.device);
         dto.insert("level".into(), json!(status.level));
-        dto.insert("manual_percent".into(), json!(self.state.lock().unwrap().manual_percent));
+        let state = self.state.lock().unwrap();
+        dto.insert("manual_percent".into(), json!(state.manual_percent));
+        dto.insert("switch_percent".into(), json!(state.config.switch_percent(chrono::Utc::now())));
+        drop(state);
         dto
     }
 
@@ -310,11 +325,37 @@ impl DimmerLight {
     /// dimmer can do (0 turns it off). The program in progress stops; the
     /// level stays until the next program.
     pub fn set(&self, body: &Map<String, Value>) -> Result<(), &'static str> {
+        if body.get("on") == Some(&Value::Bool(true)) {
+            return self.switch_on();
+        }
         let percent = percent(body, 0)?;
         self.hold(percent, HELD, |state| {
             state.runner = Runner::default();
             state.manual_percent = Some(percent);
         })
+    }
+
+    /// `light.dimmer.set` with `on`: as with the dimmer's own switch, the lamp
+    /// turns on at the level of the hour.
+    fn switch_on(&self) -> Result<(), &'static str> {
+        let status = self.driver.status();
+        match status.link {
+            Link::Unpaired => return Err("dimmer_not_paired"),
+            Link::Up => {}
+            Link::Connecting | Link::Down => return Err("light_unavailable"),
+        }
+        let mut state = self.state.lock().unwrap();
+        let percent = state.config.switch_percent(chrono::Utc::now());
+        let range = Range::of(status.min_level, status.max_level, &state.config);
+        // Written first, should the hour have just turned.
+        self.driver.set_on_level(range.level(1.0, percent));
+        self.driver.send(LevelCommand::On);
+        state.runner = Runner::default();
+        state.test_until = Some(HELD);
+        state.manual_percent = Some(percent);
+        state.kicked = true;
+        self.wake.notify_all();
+        Ok(())
     }
 
     fn hold(&self, percent: u8, until: u64, then: impl FnOnce(&mut State)) -> Result<(), &'static str> {
@@ -431,6 +472,7 @@ pub mod fake {
     pub struct FakeDriver {
         pub status: Mutex<DriverStatus>,
         pub sent: Mutex<Vec<LevelCommand>>,
+        pub on_level: Mutex<Option<u8>>,
         pub pairs: Mutex<Vec<(String, &'static str, Option<(String, String)>)>>,
         pub notify: Arc<dyn Fn(DimmerEvent) + Send + Sync>,
     }
@@ -449,6 +491,7 @@ pub mod fake {
                     last_error: None,
                 }),
                 sent: Mutex::new(Vec::new()),
+                on_level: Mutex::new(None),
                 pairs: Mutex::new(Vec::new()),
                 notify,
             })
@@ -467,10 +510,16 @@ pub mod fake {
 
         fn send(&self, command: LevelCommand) {
             self.sent.lock().unwrap().push(command);
-            self.status.lock().unwrap().level = Some(match command {
-                LevelCommand::Move { level, .. } => level,
-                LevelCommand::Off => 0,
-            });
+            let on_level = *self.on_level.lock().unwrap();
+            self.status.lock().unwrap().level = match command {
+                LevelCommand::Move { level, .. } => Some(level),
+                LevelCommand::Off => Some(0),
+                LevelCommand::On => on_level,
+            };
+        }
+
+        fn set_on_level(&self, level: u8) {
+            *self.on_level.lock().unwrap() = Some(level);
         }
 
         fn pair(&self, request: PairRequest) -> Result<(), &'static str> {
@@ -596,6 +645,23 @@ mod tests {
 
         dimmer.set_link(Link::Down);
         assert_eq!(light.test(&body(json!({ "percent": 50 }))), Err("light_unavailable"));
+    }
+
+    #[test]
+    fn the_dimmer_is_given_the_level_of_its_switch_and_turned_on_at_it() {
+        let (light, dimmer) = light(Link::Up);
+        let expected = |percent| Range::FULL.level(1.0, percent);
+        let percent = crate::dimmer_settings::config(None).switch_percent(chrono::Utc::now());
+        wait_for("the level of the switch", || *dimmer.on_level.lock().unwrap() == Some(expected(percent)));
+        assert_eq!(light.dto()["switch_percent"], json!(percent));
+
+        light.set(&body(json!({ "on": true }))).unwrap();
+        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::On));
+        assert_eq!(light.dto()["manual_percent"], json!(percent));
+        assert_eq!(dimmer.status().level, Some(expected(percent)));
+
+        dimmer.set_link(Link::Down);
+        assert_eq!(light.set(&body(json!({ "on": true }))), Err("light_unavailable"));
     }
 
     #[test]

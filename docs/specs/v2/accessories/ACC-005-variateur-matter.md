@@ -91,9 +91,9 @@ compilé avec `matter` :
 | `light.dimmer.pairing.cancel` | — | Abandonne l'appairage en cours |
 | `light.dimmer.remove` | — | Oublie le variateur ; le ruban reprend la main |
 | `light.dimmer.test` | `percent` (1 à 100) | Tient ce niveau 10 s, hors plafonds |
-| `light.dimmer.set` | `percent` (0 à 100, 0 éteint) | Règle la lampe à la main, hors plafonds ; arrête le programme en cours et tient ce niveau jusqu'au suivant (`manual_percent` dans l'état) |
+| `light.dimmer.set` | `percent` (0 à 100, 0 éteint), ou `on: true` (allume au niveau de l'heure, comme l'interrupteur) | Règle la lampe à la main, hors plafonds ; arrête le programme en cours et tient ce niveau jusqu'au suivant (`manual_percent` dans l'état) |
 | `light.dimmer.status` | — | L'état `light_dimmer` |
-| `settings.light_dimmer.set` | `sunset_percent`, `breathing_percent`, `dawn_percent`, `min_level`, `breathing_style` | Plafonds par programme |
+| `settings.light_dimmer.set` | `sunset_percent`, `breathing_percent`, `dawn_percent`, `min_level`, `breathing_style`, `evening_start`, `evening_end` (HH:MM), `timezone` | Plafonds par programme, et soirée de l'interrupteur |
 
 Seul `code` est requis pour appairer. Avec `auto`, le variateur est cherché
 6 s sur le réseau, puis en Bluetooth LE. Sans champ `wifi`, il reçoit le réseau
@@ -275,3 +275,17 @@ Les plafonds se règlent par pas de 1 % sous 5 %, de 5 % au-dessus.
   récepteur A2DP, sont-ils propres sur la puce combinée du Pi ?
 - Le variateur rouvre-t-il son appairage après `light.dimmer.remove`, ou
   faut-il le réinitialiser à la main ?
+
+## Interrupteur mural
+
+Le variateur garde lui-même le niveau auquel il s'allume (`OnLevel` de Level
+Control) : son interrupteur ne dépend pas du réveil. Le réveil y écrit le
+plafond `sunset_percent` (coucher de soleil, lecture) pendant la soirée
+(`evening_start` à `evening_end`, 19:00 à 07:00 par défaut, fuseau
+`timezone`), 100 % le reste du temps. Il recalcule ce niveau au moins chaque
+minute et ne l'écrit que s'il change, puis à chaque redémarrage du daemon.
+`switch_percent` dans l'état donne le niveau de l'heure.
+
+La vérification périodique lit `OnOff` et `CurrentLevel` : un allumage ou une
+extinction à l'interrupteur apparaît dans `level` en moins d'une minute.
+Vérifié en boucle locale contre `dimmable_light` (`tests/loopback.rs`).

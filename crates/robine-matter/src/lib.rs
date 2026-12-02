@@ -27,6 +27,8 @@ pub enum LevelCommand {
     Move { level: u8, transition_ds: u16 },
     /// `Off`.
     Off,
+    /// `On`: the dimmer goes to its `OnLevel`, as with its own switch.
+    On,
 }
 
 /// How the dimmer to commission is reached.
@@ -155,6 +157,22 @@ pub(crate) struct Shared {
     pub slot: Mutex<Option<LevelCommand>>,
     pub pairing: AtomicBool,
     pub cancel: AtomicBool,
+    /// The `OnLevel` the dimmer must hold, and the one it was last given.
+    pub on_level: Mutex<OnLevel>,
+}
+
+/// The level the dimmer turns on at, from its own switch or an `On`.
+#[derive(Default)]
+pub(crate) struct OnLevel {
+    pub wanted: Option<u8>,
+    pub written: Option<u8>,
+}
+
+impl OnLevel {
+    /// What the dimmer must still be given.
+    pub fn owed(&self) -> Option<u8> {
+        self.wanted.filter(|wanted| self.written != Some(*wanted))
+    }
 }
 
 impl Shared {
@@ -208,6 +226,7 @@ impl Dimmer {
                 slot: Mutex::new(None),
                 pairing: AtomicBool::new(false),
                 cancel: AtomicBool::new(false),
+                on_level: Mutex::new(OnLevel::default()),
             }),
             thread: Mutex::new(None),
         };
@@ -311,6 +330,21 @@ impl Dimmer {
             (self.shared.config.notify)(Event::Removed);
         }
         Ok(())
+    }
+
+    /// The level the dimmer turns on at from its own switch (1 to 254). It
+    /// is written once the dimmer answers, and again after every restart of
+    /// this side. Never blocks.
+    pub fn set_on_level(&self, level: u8) {
+        let level = level.clamp(1, 254);
+        let owed = {
+            let mut on_level = self.shared.on_level.lock().unwrap();
+            on_level.wanted = Some(level);
+            on_level.owed().is_some()
+        };
+        if owed && self.paired() {
+            self.request(Request::Command);
+        }
     }
 
     /// The level the dimmer must go to. Never blocks; a command that cannot

@@ -90,7 +90,12 @@ impl Driver for MatterDriver {
         self.dimmer.send(match command {
             LevelCommand::Move { level, transition_ds } => robine_matter::LevelCommand::Move { level, transition_ds },
             LevelCommand::Off => robine_matter::LevelCommand::Off,
+            LevelCommand::On => robine_matter::LevelCommand::On,
         });
+    }
+
+    fn set_on_level(&self, level: u8) {
+        self.dimmer.set_on_level(level);
     }
 
     fn pair(&self, request: PairRequest) -> Result<(), &'static str> {

@@ -61,6 +61,7 @@ fn tell(dimmer: &Dimmer, command: LevelCommand) -> bool {
     let expected = match command {
         LevelCommand::Move { level, .. } => level,
         LevelCommand::Off => 0,
+        LevelCommand::On => return { dimmer.send(command); true },
     };
     let sent = Instant::now();
     dimmer.send(command);

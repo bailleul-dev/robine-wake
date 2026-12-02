@@ -1716,7 +1716,7 @@ fn dimmer_card(desktop: Bool) -> Element {
 fn render_dimmer_card(desktop: Bool) -> Element {
   let state = store.use_app_state()
   let #(code, set_code) = redraw.use_state("")
-  let dimmer.Dimmer(link:, pairing:, ceilings:, percent:, ..) =
+  let dimmer.Dimmer(link:, pairing:, ceilings:, percent:, switch:, ..) =
     state.clock.dimmer
   let paired = dimmer.paired(state.clock.dimmer)
   let text = fn(color, content) {
@@ -1744,6 +1744,18 @@ fn render_dimmer_card(desktop: Bool) -> Element {
         dimmer_manual(
           option.unwrap(percent, 0),
           state.busy || link != dimmer.Reachable,
+        ),
+        text(
+          theme.muted,
+          "À l’interrupteur, la lampe s’allume à "
+            <> int.to_string(ceilings.sunset)
+            <> " % de "
+            <> switch.evening_start
+            <> " à "
+            <> switch.evening_end
+            <> ", à 100 % le reste du temps. En ce moment : "
+            <> int.to_string(switch.now_percent)
+            <> " %.",
         ),
         dimmer_ceiling(
           "Coucher de soleil, lecture",
@@ -1843,7 +1855,12 @@ fn dimmer_manual(percent: Int, disabled: Bool) -> Element {
     theme.icon_button(
       pick(on, "bulb", "bulb-outline"),
       pick(on, "Éteindre la lampe", "Allumer la lampe"),
-      fn() { set(pick(on, 0, 30)) },
+      fn() {
+        case on {
+          True -> set(0)
+          False -> ignore(actions.send(command.SwitchDimmerOn))
+        }
+      },
       disabled,
       pick(on, theme.lavender, theme.muted),
     ),

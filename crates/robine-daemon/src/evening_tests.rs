@@ -255,6 +255,9 @@ fn the_ceilings_of_the_dimmer_are_set_and_kept() {
             "dawn_percent": 100,
             "min_level": null,
             "breathing_style": "pulse",
+            "evening_start": "19:00",
+            "evening_end": "07:00",
+            "timezone": "Europe/Paris",
         })
     );
 

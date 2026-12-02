@@ -121,3 +121,18 @@ pub fn the_lamp_steps_finely_near_the_bottom_test() {
   assert dimmer.manual_step(1, False) == 0
   assert dimmer.manual_step(0, False) == 0
 }
+
+pub fn the_switch_level_and_its_evening_are_read_test() {
+  let assert Ok(clock) =
+    json.parse(
+      "{\"light_dimmer\":{\"link\":\"up\",\"switch_percent\":30,\"settings\":{\"sunset_percent\":30,\"evening_start\":\"20:00\",\"evening_end\":\"06:30\"}}}",
+      snapshot.decoder(),
+    )
+  assert clock.dimmer.switch
+    == dimmer.Switch(
+      evening_start: "20:00",
+      evening_end: "06:30",
+      now_percent: 30,
+    )
+  assert command.operation(command.SwitchDimmerOn) == "light.dimmer.set"
+}

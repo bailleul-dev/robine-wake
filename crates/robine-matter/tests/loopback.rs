@@ -102,6 +102,21 @@ fn pairs_drives_restarts_and_forgets_a_dimmer() {
     wait_for("the last command", 15, || dimmer.status().level == Some(200));
     dimmer.send(LevelCommand::Off);
     wait_for("off", 15, || dimmer.status().level == Some(0));
+
+    // Its own switch turns it on at the OnLevel it was given; the check that
+    // follows the next OnLevel reads where it went.
+    dimmer.set_on_level(77);
+    std::thread::sleep(Duration::from_secs(1));
+    dimmer.send(LevelCommand::On);
+    wait_for("on", 15, || dimmer.status().level.is_none());
+    dimmer.set_on_level(90);
+    wait_for("the OnLevel reached", 15, || dimmer.status().level == Some(77));
+    dimmer.send(LevelCommand::Off);
+    wait_for("off again", 15, || dimmer.status().level == Some(0));
+    dimmer.send(LevelCommand::On);
+    wait_for("on again", 15, || dimmer.status().level.is_none());
+    dimmer.set_on_level(91);
+    wait_for("the new OnLevel reached", 15, || dimmer.status().level == Some(90));
     assert_eq!(
         dimmer
             .pair(PairRequest {
