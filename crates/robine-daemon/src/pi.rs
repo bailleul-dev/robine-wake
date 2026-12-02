@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::ambience::{self, LightAmbience};
 use crate::breathing::{self, Breathing};
+use crate::dimmer_settings;
 use crate::room_light::RoomLight;
 use crate::night_radio::{self, NightRadio};
 use crate::speaker::Env;
@@ -30,6 +31,7 @@ pub const OPERATIONS: &[&str] = &[
     "session.dismiss",
     "settings.smartphone_dismiss.set",
     "settings.night_radio.set",
+    "settings.light_dimmer.set",
     "clock.confirm",
     "camera.calibrate",
     "history.erase",
@@ -143,6 +145,27 @@ impl Pi<'_> {
             publish(out, STATE_CHANGED);
         }
         Ok(night_radio::dto(&self.night_radio.status(&config)))
+    }
+
+    /// `settings.light_dimmer.set`: the ceilings of the light programs on
+    /// the dimmer (ACC-005).
+    fn set_light_dimmer(&mut self, body: &Map<String, Value>, out: &mut Outcome) -> Result<Value, ExtensionError> {
+        let stored = dimmer_settings::update(self.extra.settings.get("light_dimmer"), body).map_err(|errors| {
+            ExtensionError::Validation(
+                errors
+                    .into_iter()
+                    .map(|(field, message)| (field, message.as_str().unwrap_or_default().to_string()))
+                    .collect(),
+            )
+        })?;
+        self.extra.settings.insert("light_dimmer".into(), stored);
+        out.persist = true;
+        publish(out, STATE_CHANGED);
+        Ok(self.light_dimmer_dto())
+    }
+
+    fn light_dimmer_dto(&self) -> Value {
+        json!({ "settings": dimmer_settings::dto(self.extra.settings.get("light_dimmer")) })
     }
 
     /// `light.program`, forwarded to the ESP32 (`LightAmbience.start/2`).
@@ -314,6 +337,7 @@ impl Extension for Pi<'_> {
     ) -> Option<Result<Value, ExtensionError>> {
         let result = match operation {
             "settings.night_radio.set" => self.set_night_radio(device, body, ctx, out),
+            "settings.light_dimmer.set" => self.set_light_dimmer(body, out),
             "camera.calibrate" => Err(ExtensionError::Code("capability_unavailable")),
             "light.program" => self.light_program(device, body),
             "light.get" => light_reply(self.light.get()),
@@ -348,6 +372,7 @@ impl Extension for Pi<'_> {
         state.remove("hue_targets");
         state.insert("breathing".into(), self.evening.breathing.status(self.env.time));
         state.insert("light_ambience".into(), self.evening.ambience.status(self.env.time));
+        state.insert("light_dimmer".into(), self.light_dimmer_dto());
         state.insert("lora".into(), self.status.lora.clone());
         state.insert(
             "night_radio".into(),

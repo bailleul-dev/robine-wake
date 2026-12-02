@@ -8,6 +8,7 @@ mod bluetooth_audio;
 mod breathing;
 mod cli;
 mod clock;
+mod dimmer_settings;
 mod event_log;
 mod events;
 #[cfg(test)]

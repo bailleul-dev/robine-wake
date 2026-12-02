@@ -235,3 +235,31 @@ fn a_light_error_keeps_its_code() {
     let (unreachable, _) = w.execute("light.program", json!({ "program": "off" }));
     assert_eq!(unreachable["error"]["code"], "light_unavailable");
 }
+
+#[test]
+fn the_ceilings_of_the_dimmer_are_set_and_kept() {
+    let mut w = world();
+    assert_eq!(
+        w.state()["light_dimmer"]["settings"],
+        json!({
+            "sunset_percent": 30,
+            "breathing_percent": 10,
+            "dawn_percent": 100,
+            "min_level": null,
+            "breathing_style": "pulse",
+        })
+    );
+
+    let (set, outcome) = w.execute("settings.light_dimmer.set", json!({ "sunset_percent": 12 }));
+    assert_eq!(set["status"], "ok");
+    assert_eq!(set["body"]["settings"]["sunset_percent"], 12);
+    assert!(outcome.persist, "saved to the settings file");
+    assert_eq!(w.extra.settings["light_dimmer"]["sunset_percent"], 12);
+    assert_eq!(w.state()["light_dimmer"]["settings"]["sunset_percent"], 12);
+    assert_eq!(w.state()["light_dimmer"]["settings"]["dawn_percent"], 100);
+
+    let (refused, outcome) = w.execute("settings.light_dimmer.set", json!({ "dawn_percent": 0 }));
+    assert_eq!(refused["error"]["code"], "validation_failed");
+    assert!(!outcome.persist);
+    assert_eq!(w.state()["light_dimmer"]["settings"]["dawn_percent"], 100);
+}
