@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Trials of the Matter dimmer on the clock (ACC-005), over its HTTP API.
+#
+#   scripts/dimmer-trial pair <code> [auto|ble|ip]   pair, following the stages
+#   scripts/dimmer-trial status                      the light_dimmer state
+#   scripts/dimmer-trial test <percent>              hold a level for 10 s
+#   scripts/dimmer-trial sunset [minutes]            sunset, printing the level
+#   scripts/dimmer-trial dawn [minutes]              dawn, printing the level
+#   scripts/dimmer-trial breathing [minutes]         breathing 0-4-0-6
+#   scripts/dimmer-trial off                         stop the program
+#   scripts/dimmer-trial ceilings <sunset> <breathing> <dawn>   percents
+#   scripts/dimmer-trial restart                     restart the daemon (ssh), time the link (G3)
+#   scripts/dimmer-trial logs                        the daemon's journal (ssh)
+#   scripts/dimmer-trial cancel | remove
+#
+# HOST (default robine-wake.local) and PORT (default 4000) name the clock.
+# The setup code is sent to the clock only; it is not printed.
+set -euo pipefail
+
+HOST="${HOST:-robine-wake.local}"
+PORT="${PORT:-4000}"
+SSH_OPTS=(-o "UserKnownHostsFile=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/output/known_hosts" -o StrictHostKeyChecking=accept-new)
+
+call() { # op, JSON body
+  curl -sS --max-time 15 -X POST "http://$HOST:$PORT/api/v1/command" \
+    -H 'content-type: application/json' \
+    -d "$(jq -cn --arg op "$1" --argjson body "${2:-{\}}" '{v: 1, op: $op, body: $body}')"
+}
+
+dimmer() { call light.dimmer.status | jq -c '.. | objects | select(has("link") and has("paired"))' | head -1; }
+
+follow_pairing() {
+  local last="" started=$SECONDS state stage
+  while :; do
+    state="$(dimmer)"
+    stage="$(jq -r '.pairing.stage // "-"' <<<"$state")"
+    if [[ "$stage" != "$last" ]]; then
+      printf '%4d s  %s\n' $((SECONDS - started)) "$stage"
+      last="$stage"
+    fi
+    case "$stage" in
+      done) jq '{link, device, level}' <<<"$state"; return 0 ;;
+      failed) jq '.pairing' <<<"$state"; return 1 ;;
+    esac
+    if ((SECONDS - started > 330)); then echo "no end after 330 s" >&2; return 1; fi
+    sleep 1
+  done
+}
+
+watch_program() { # seconds
+  local until=$((SECONDS + $1))
+  while ((SECONDS < until)); do
+    printf '%s  light %s  dimmer %s\n' "$(date +%T)" \
+      "$(call light.get | jq -c '.. | objects | select(has("program")) | {program, elapsed_ms, level, brightness} | with_entries(select(.value != null))' | head -1)" \
+      "$(dimmer | jq -c '{link, level}')"
+    sleep 5
+  done
+}
+
+program() { # name, minutes, extra JSON
+  local ms=$(( ${2:-2} * 60000 ))
+  call light.program "$(jq -cn --arg program "$1" --argjson ms "$ms" --argjson extra "${3:-{\}}" '{program: $program, duration_ms: $ms} + $extra')" | jq -c .
+  watch_program $(( ${2:-2} * 60 + 10 ))
+}
+
+case "${1:-}" in
+  pair)
+    [[ -n "${2:-}" ]] || { echo "usage: $0 pair <code> [auto|ble|ip]" >&2; exit 2; }
+    call light.dimmer.pair "$(jq -cn --arg code "$2" --arg transport "${3:-auto}" '{code: $code, transport: $transport}')" | jq -c .
+    follow_pairing
+    ;;
+  status) call light.dimmer.status | jq . ;;
+  test) call light.dimmer.test "{\"percent\": ${2:?percent}}" | jq -c . ;;
+  sunset) program sunset "${2:-2}" ;;
+  dawn) program dawn "${2:-2}" ;;
+  breathing) program breathing "${2:-2}" '{"cadence": "0-4-0-6"}' ;;
+  off) call light.program '{"program": "off"}' | jq -c . ;;
+  ceilings)
+    call settings.light_dimmer.set "{\"sunset_percent\": ${2:?sunset}, \"breathing_percent\": ${3:?breathing}, \"dawn_percent\": ${4:?dawn}}" | jq -c .
+    ;;
+  restart)
+    ssh "${SSH_OPTS[@]}" "root@$HOST" sv restart robine-wake
+    started=$SECONDS
+    until [[ "$(dimmer 2>/dev/null | jq -r .link 2>/dev/null)" == "up" ]]; do
+      if ((SECONDS - started > 90)); then echo "link not up after 90 s" >&2; dimmer; exit 1; fi
+      sleep 1
+    done
+    echo "link up $((SECONDS - started)) s after the restart"
+    ;;
+  logs) ssh "${SSH_OPTS[@]}" "root@$HOST" 'tail -n 300 /run/log/robine-wake/current' ;;
+  cancel) call light.dimmer.pairing.cancel | jq -c . ;;
+  remove) call light.dimmer.remove | jq -c . ;;
+  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

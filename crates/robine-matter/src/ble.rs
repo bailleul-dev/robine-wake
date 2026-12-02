@@ -11,6 +11,7 @@ use core::pin::pin;
 use std::net::UdpSocket;
 
 use rs_matter::crypto::Crypto;
+use rs_matter::error::ErrorCode;
 use rs_matter::transport::network::btp::bluez::{run_central, scan};
 use rs_matter::transport::network::btp::Btp;
 use rs_matter::transport::network::mdns::CommissionableFilter;
@@ -52,7 +53,11 @@ pub(crate) async fn pair<C: Crypto>(
     let peer = guarded(ctx.shared, u64::from(SCAN_SECS) + 5, async {
         scan(&connection, None, filter, Some(SCAN_SECS), |address, _advertisement| Some(address))
             .await
-            .map_err(|error| Failure::of("dimmer_not_found", error))
+            // BlueZ not answering is not a dimmer that stays silent.
+            .map_err(|error| match error.code() {
+                ErrorCode::DBusError => Failure::of("ble_unavailable", error),
+                _ => Failure::of("dimmer_not_found", error),
+            })
     })
     .await
     .map_err(|failure| match failure.code {

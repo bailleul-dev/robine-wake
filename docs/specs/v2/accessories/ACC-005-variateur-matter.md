@@ -201,6 +201,41 @@ curl -X POST http://robine-wake.local:4000/api/v1/command -H 'content-type: appl
 
 En cas d'échec, `pairing.error` et `pairing.detail` de l'état disent où.
 
+`scripts/dimmer-trial` enchaîne ces appels (`HOST` et `PORT` désignent le
+réveil) :
+
+```sh
+scripts/dimmer-trial pair CODE-DE-L-ETIQUETTE   # suit les étapes jusqu'à done ou failed
+scripts/dimmer-trial test 20                    # G4 : un niveau tenu 10 s
+scripts/dimmer-trial ceilings 30 10 100         # plafonds coucher, respiration, aube
+scripts/dimmer-trial sunset 2                   # niveau commandé toutes les 5 s
+scripts/dimmer-trial dawn 20                    # G5
+scripts/dimmer-trial breathing 10               # G6
+scripts/dimmer-trial restart                    # G3 : délai du lien après redémarrage
+scripts/dimmer-trial logs                       # journal du daemon, par ssh
+```
+
+### Essai du contrôleur seul (G2a, depuis un PC)
+
+L'exemple `dimmer` de `robine-matter` est le contrôleur sans le daemon. Il
+sert à séparer une panne de la pile Matter d'une panne de la fenêtre BLE du
+Pi. BlueZ doit tourner sur le PC (`systemctl start bluetooth`) ; le Wi-Fi
+transmis est celui du `.env`.
+
+```sh
+cargo build -p robine-matter --features ble --example dimmer
+scripts/with-env target/debug/examples/dimmer pair CODE-DE-L-ETIQUETTE ble
+target/debug/examples/dimmer sweep            # G4 : 1, 2, 3, 5 ... 254, 3 s chacun
+target/debug/examples/dimmer ramp 1 254 1200  # G5 : une seule transition de 20 min
+target/debug/examples/dimmer breathe 25 600   # G6 : commandes non acquittées comptées
+target/debug/examples/dimmer unpair           # avant d'appairer depuis le Pi
+```
+
+`ROBINE_MATTER_LOG=debug` affiche les journaux de `rs-matter`. L'appairage
+est gardé dans `./robine_matter_trial.json` (`ROBINE_MATTER_STATE`). Un
+variateur appairé ainsi doit être retiré (`unpair`) ou réinitialisé avant de
+l'appairer depuis le réveil.
+
 ### Replis
 
 - G2a échoue dans le client GATT de `rs-matter` : écrire la colle GATT sur
