@@ -1,0 +1,582 @@
+//! The Matter dimmer as the light of the room (ACC-005).
+//!
+//! Once paired, the dimmer takes the strip's place: the light programs come
+//! here, are turned into Level Control commands under the ceiling of each
+//! ([`crate::dimmer_program`]) and are sent as their time comes, from a
+//! thread of its own. Nothing here waits for the dimmer: a program is
+//! accepted at once, and a dimmer that does not answer is caught up with when
+//! it comes back.
+
+use std::net::SocketAddrV6;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use robine_api::parse_program;
+use serde_json::{json, Map, Value};
+
+use crate::dimmer_program::{LevelCommand, Range, Runner};
+use crate::dimmer_settings::Config;
+use crate::room_light::Substitute;
+use crate::speaker::Light;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Unpaired,
+    /// Paired, not reached yet since the start.
+    Connecting,
+    Up,
+    Down,
+}
+
+impl Link {
+    fn as_str(self) -> &'static str {
+        match self {
+            Link::Unpaired => "unpaired",
+            Link::Connecting => "connecting",
+            Link::Up => "up",
+            Link::Down => "down",
+        }
+    }
+}
+
+/// What the Matter stack says of the dimmer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DriverStatus {
+    pub link: Link,
+    /// `MinLevel` and `MaxLevel` of the dimmer, when it gave them.
+    pub min_level: Option<u8>,
+    pub max_level: Option<u8>,
+    /// The dimmer, as the state shows it.
+    pub device: Value,
+    /// Level of the last command it acknowledged, 0 once off.
+    pub level: Option<u8>,
+    /// The pairing in progress or how the last one ended.
+    pub pairing: Value,
+    pub pairing_active: bool,
+    pub last_error: Option<String>,
+}
+
+pub struct PairRequest {
+    pub code: String,
+    /// `auto`, `ble` or `ip`.
+    pub transport: &'static str,
+    /// SSID and passphrase, for a dimmer that is not on the network yet.
+    pub wifi: Option<(String, String)>,
+    pub address: Option<SocketAddrV6>,
+    pub endpoint: u16,
+}
+
+/// The Matter controller, as the light needs it.
+pub trait Driver: Send + Sync {
+    fn status(&self) -> DriverStatus;
+    /// Never blocks; the latest command wins.
+    fn send(&self, command: LevelCommand);
+    fn pair(&self, request: PairRequest) -> Result<(), &'static str>;
+    fn cancel_pairing(&self);
+    fn unpair(&self) -> Result<(), &'static str>;
+    /// How a dimmer can be reached for its pairing: `ip`, `ble`.
+    fn transports(&self) -> Vec<&'static str>;
+}
+
+/// What the host is told of, from the Matter thread or the caller's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DimmerEvent {
+    Changed,
+    Paired,
+    Removed,
+    PairingFailed(&'static str),
+}
+
+/// How long `light.dimmer.test` holds its level.
+const TEST_MS: u64 = 10_000;
+
+struct State {
+    runner: Runner,
+    config: Config,
+    /// A level is being tried until then.
+    test_until: Option<u64>,
+    /// Something changed: the thread must look again.
+    kicked: bool,
+}
+
+pub struct DimmerLight {
+    driver: Box<dyn Driver>,
+    state: Mutex<State>,
+    wake: Condvar,
+    started: Instant,
+    on_event: OnceLock<Box<dyn Fn(DimmerEvent) + Send + Sync>>,
+}
+
+impl DimmerLight {
+    /// `driver` is given the function to call as things happen to the dimmer.
+    pub fn start(
+        config: Config,
+        driver: impl FnOnce(Arc<dyn Fn(DimmerEvent) + Send + Sync>) -> Box<dyn Driver>,
+    ) -> Arc<DimmerLight> {
+        let light = Arc::new_cyclic(|light: &Weak<DimmerLight>| {
+            let light = light.clone();
+            let notify: Arc<dyn Fn(DimmerEvent) + Send + Sync> = Arc::new(move |event| {
+                if let Some(light) = light.upgrade() {
+                    light.event(event);
+                }
+            });
+            DimmerLight {
+                driver: driver(notify),
+                state: Mutex::new(State { runner: Runner::default(), config, test_until: None, kicked: false }),
+                wake: Condvar::new(),
+                started: Instant::now(),
+                on_event: OnceLock::new(),
+            }
+        });
+        let runner = light.clone();
+        std::thread::Builder::new()
+            .name("dimmer".into())
+            .spawn(move || loop {
+                runner.step();
+            })
+            .expect("cannot start the dimmer thread");
+        light
+    }
+
+    /// Who is told of pairings and of changes of the status. Called from
+    /// other threads, sometimes within a command: it must not block.
+    pub fn on_event(&self, listener: Box<dyn Fn(DimmerEvent) + Send + Sync>) {
+        let _ = self.on_event.set(listener);
+    }
+
+    fn event(&self, event: DimmerEvent) {
+        if event == DimmerEvent::Removed {
+            self.state.lock().unwrap().runner = Runner::default();
+        }
+        self.kick();
+        if let Some(listener) = self.on_event.get() {
+            listener(event);
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn kick(&self) {
+        self.state.lock().unwrap().kicked = true;
+        self.wake.notify_all();
+    }
+
+    /// Sends what is due, then sleeps until the next command is.
+    fn step(&self) {
+        let status = self.driver.status();
+        let mut state = self.state.lock().unwrap();
+        let now = self.now_ms();
+        let wake = match (status.link, state.test_until) {
+            (Link::Unpaired, _) => {
+                state.runner = Runner::default();
+                state.test_until = None;
+                None
+            }
+            (_, Some(until)) if now < until => Some(until),
+            (_, Some(_)) => {
+                state.test_until = None;
+                state.runner.resync();
+                Some(now)
+            }
+            (link, None) => {
+                let range = Range::of(status.min_level, status.max_level, &state.config);
+                let config = state.config;
+                let (command, wake) = state.runner.next(now, link == Link::Up, range, &config);
+                if let Some(command) = command {
+                    self.driver.send(command);
+                }
+                wake
+            }
+        };
+        if !state.kicked {
+            let sleep = wake.map_or(Duration::from_secs(3_600), |wake| Duration::from_millis(wake.saturating_sub(now)));
+            if !sleep.is_zero() {
+                state = self.wake.wait_timeout(state, sleep).unwrap().0;
+            }
+        }
+        state.kicked = false;
+    }
+
+    pub fn set_config(&self, config: Config) {
+        self.state.lock().unwrap().config = config;
+        self.kick();
+    }
+
+    pub fn paired(&self) -> bool {
+        self.driver.status().link != Link::Unpaired
+    }
+
+    pub fn pairing(&self) -> bool {
+        self.driver.status().pairing_active
+    }
+
+    /// Whether the dimmer still has something to be told soon: the radios
+    /// must stay up for it.
+    pub fn busy(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.test_until.is_some() || state.runner.busy(self.now_ms())
+    }
+
+    /// `light_dimmer` of the state, `settings` apart.
+    pub fn dto(&self) -> Map<String, Value> {
+        let status = self.driver.status();
+        let mut dto = Map::new();
+        dto.insert("paired".into(), json!(status.link != Link::Unpaired));
+        dto.insert("link".into(), json!(status.link.as_str()));
+        dto.insert("transports".into(), json!(self.driver.transports()));
+        dto.insert("pairing".into(), status.pairing);
+        dto.insert("device".into(), status.device);
+        dto.insert("level".into(), json!(status.level));
+        dto
+    }
+
+    /// `matter_light` of the health report.
+    pub fn health(&self) -> Value {
+        let status = self.driver.status();
+        json!({
+            "state": match status.link {
+                Link::Unpaired => "unpaired",
+                Link::Connecting => "connecting",
+                Link::Up => "available",
+                Link::Down => "unreachable",
+            },
+            "level": status.level,
+            "last_error": status.last_error,
+        })
+    }
+
+    /// `light.dimmer.pair`: answers at once, the pairing shows in the state.
+    pub fn pair(&self, body: &Map<String, Value>, wake_active: bool) -> Result<(), &'static str> {
+        let code = body.get("code").and_then(Value::as_str).ok_or("invalid_body")?;
+        let transport = match body.get("transport").map(|transport| transport.as_str()) {
+            None | Some(Some("auto")) => "auto",
+            Some(Some("ble")) => "ble",
+            Some(Some("ip")) => "ip",
+            Some(_) => return Err("invalid_body"),
+        };
+        let wifi = match body.get("wifi") {
+            None | Some(Value::Null) => None,
+            Some(wifi) => match (wifi.get("ssid").and_then(Value::as_str), wifi.get("passphrase").and_then(Value::as_str)) {
+                (Some(ssid), Some(passphrase)) if !ssid.is_empty() && ssid.len() <= 32 => {
+                    Some((ssid.to_string(), passphrase.to_string()))
+                }
+                _ => return Err("invalid_body"),
+            },
+        };
+        let address = match body.get("address") {
+            None | Some(Value::Null) => None,
+            Some(address) => Some(address.as_str().and_then(|text| text.parse().ok()).ok_or("invalid_body")?),
+        };
+        let endpoint = match body.get("endpoint") {
+            None | Some(Value::Null) => 1,
+            Some(endpoint) => endpoint
+                .as_u64()
+                .filter(|endpoint| (1..=65_534).contains(endpoint))
+                .ok_or("invalid_body")? as u16,
+        };
+        if wake_active {
+            return Err("wake_session_active");
+        }
+        self.driver.pair(PairRequest { code: code.to_string(), transport, wifi, address, endpoint })
+    }
+
+    pub fn cancel_pairing(&self) {
+        self.driver.cancel_pairing();
+    }
+
+    /// `light.dimmer.remove`: the strip is the light again.
+    pub fn remove(&self) -> Result<(), &'static str> {
+        self.driver.unpair()
+    }
+
+    /// `light.dimmer.test`: a level to look at for a few seconds, as a share
+    /// of everything the dimmer can do, whatever the ceilings.
+    pub fn test(&self, body: &Map<String, Value>) -> Result<(), &'static str> {
+        let percent = body
+            .get("percent")
+            .and_then(Value::as_u64)
+            .filter(|percent| (1..=100).contains(percent))
+            .ok_or("invalid_body")? as u8;
+        let status = self.driver.status();
+        match status.link {
+            Link::Unpaired => return Err("dimmer_not_paired"),
+            Link::Up => {}
+            Link::Connecting | Link::Down => return Err("light_unavailable"),
+        }
+        let mut state = self.state.lock().unwrap();
+        let range = Range::of(status.min_level, status.max_level, &state.config);
+        self.driver.send(LevelCommand::Move { level: range.level(1.0, percent), transition_ds: 5 });
+        state.test_until = Some(self.now_ms() + TEST_MS);
+        state.kicked = true;
+        self.wake.notify_all();
+        Ok(())
+    }
+
+    fn play(&self, body: &Value) -> Result<(), String> {
+        let body = body.as_object().ok_or("rejected:invalid_body")?;
+        let scene = parse_program(body, self.now_ms()).map_err(|code| format!("rejected:{code}"))?;
+        let mut state = self.state.lock().unwrap();
+        state.test_until = None;
+        state.runner.start(scene);
+        state.kicked = true;
+        self.wake.notify_all();
+        Ok(())
+    }
+}
+
+impl Light for DimmerLight {
+    /// A program asked for by someone who waits for the answer: refused when
+    /// the dimmer cannot be reached, as the strip's is.
+    fn program(&self, body: Value) -> Result<Value, String> {
+        if self.driver.status().link != Link::Up {
+            // Still validated: a wrong program is a wrong program.
+            let body = body.as_object().ok_or("rejected:invalid_body")?;
+            parse_program(body, self.now_ms()).map_err(|code| format!("rejected:{code}"))?;
+            return Err("light_unavailable".into());
+        }
+        self.play(&body)?;
+        Substitute::get(self)
+    }
+
+    /// The wake session's dawn: always taken, and caught up with if the
+    /// dimmer comes back while it lasts.
+    fn start_program(&self, body: Value) {
+        let _ = self.play(&body);
+    }
+}
+
+impl Substitute for DimmerLight {
+    fn in_place(&self) -> bool {
+        self.paired()
+    }
+
+    fn get(&self) -> Result<Value, String> {
+        let status = self.driver.status();
+        let state = self.state.lock().unwrap();
+        Ok(json!({
+            "name": "dimmer",
+            "program": state.runner.scene().and_then(|scene| scene.program()),
+            "level": status.level,
+            "link": status.link.as_str(),
+        }))
+    }
+
+    fn failure(&self) -> Option<Value> {
+        let status = self.driver.status();
+        (status.link == Link::Down).then(|| json!(status.last_error.unwrap_or_else(|| "unreachable".into())))
+    }
+}
+
+/// `light_dimmer` of the state when this build drives no dimmer.
+pub fn absent_dto() -> Map<String, Value> {
+    let mut dto = Map::new();
+    dto.insert("paired".into(), json!(false));
+    dto.insert("link".into(), json!("unpaired"));
+    dto.insert("transports".into(), json!([]));
+    dto.insert("pairing".into(), Value::Null);
+    dto.insert("device".into(), Value::Null);
+    dto.insert("level".into(), Value::Null);
+    dto
+}
+
+#[cfg(test)]
+pub mod fake {
+    use super::*;
+
+    /// A dimmer that keeps what it is sent.
+    pub struct FakeDriver {
+        pub status: Mutex<DriverStatus>,
+        pub sent: Mutex<Vec<LevelCommand>>,
+        pub pairs: Mutex<Vec<(String, &'static str, Option<(String, String)>)>>,
+        pub notify: Arc<dyn Fn(DimmerEvent) + Send + Sync>,
+    }
+
+    impl FakeDriver {
+        pub fn new(link: Link, notify: Arc<dyn Fn(DimmerEvent) + Send + Sync>) -> Arc<FakeDriver> {
+            Arc::new(FakeDriver {
+                status: Mutex::new(DriverStatus {
+                    link,
+                    min_level: None,
+                    max_level: None,
+                    device: if link == Link::Unpaired { Value::Null } else { json!({ "endpoint": 1 }) },
+                    level: None,
+                    pairing: Value::Null,
+                    pairing_active: false,
+                    last_error: None,
+                }),
+                sent: Mutex::new(Vec::new()),
+                pairs: Mutex::new(Vec::new()),
+                notify,
+            })
+        }
+
+        pub fn set_link(&self, link: Link) {
+            self.status.lock().unwrap().link = link;
+            (self.notify)(DimmerEvent::Changed);
+        }
+    }
+
+    impl Driver for Arc<FakeDriver> {
+        fn status(&self) -> DriverStatus {
+            self.status.lock().unwrap().clone()
+        }
+
+        fn send(&self, command: LevelCommand) {
+            self.sent.lock().unwrap().push(command);
+            self.status.lock().unwrap().level = Some(match command {
+                LevelCommand::Move { level, .. } => level,
+                LevelCommand::Off => 0,
+            });
+        }
+
+        fn pair(&self, request: PairRequest) -> Result<(), &'static str> {
+            if self.status.lock().unwrap().link != Link::Unpaired {
+                return Err("dimmer_already_paired");
+            }
+            if request.code != "3497-011-2332" {
+                return Err("invalid_setup_code");
+            }
+            self.pairs.lock().unwrap().push((request.code, request.transport, request.wifi));
+            {
+                let mut status = self.status.lock().unwrap();
+                status.link = Link::Up;
+                status.device = json!({ "endpoint": request.endpoint });
+                status.pairing = json!({ "stage": "done", "error": null });
+            }
+            (self.notify)(DimmerEvent::Paired);
+            Ok(())
+        }
+
+        fn cancel_pairing(&self) {}
+
+        fn unpair(&self) -> Result<(), &'static str> {
+            {
+                let mut status = self.status.lock().unwrap();
+                if status.link == Link::Unpaired {
+                    return Err("dimmer_not_paired");
+                }
+                status.link = Link::Unpaired;
+                status.device = Value::Null;
+                status.level = None;
+            }
+            (self.notify)(DimmerEvent::Removed);
+            Ok(())
+        }
+
+        fn transports(&self) -> Vec<&'static str> {
+            vec!["ip", "ble"]
+        }
+    }
+
+    /// A dimmer light over a fake dimmer in the given state.
+    pub fn light(link: Link) -> (Arc<DimmerLight>, Arc<FakeDriver>) {
+        let mut fake = None;
+        let light = DimmerLight::start(crate::dimmer_settings::config(None), |notify| {
+            let driver = FakeDriver::new(link, notify);
+            fake = Some(driver.clone());
+            Box::new(driver)
+        });
+        (light, fake.unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::light;
+    use super::*;
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn body(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_program_reaches_the_dimmer_under_its_ceiling() {
+        let (light, dimmer) = light(Link::Up);
+        let reply = light.program(json!({ "program": "sunset", "duration_ms": 600_000 })).unwrap();
+        assert_eq!(reply["program"], "sunset");
+        wait_for("the first move", || !dimmer.sent.lock().unwrap().is_empty());
+        let ceiling = Range::FULL.ceiling(30);
+        assert_eq!(dimmer.sent.lock().unwrap()[0], LevelCommand::Move { level: ceiling, transition_ds: 10 });
+        assert!(light.busy());
+
+        light.program(json!({ "program": "off" })).unwrap();
+        wait_for("off", || dimmer.sent.lock().unwrap().last() == Some(&LevelCommand::Off));
+        wait_for("idle", || !light.busy());
+    }
+
+    #[test]
+    fn a_wrong_program_is_refused_as_the_strip_refuses_it() {
+        let (light, _) = light(Link::Up);
+        assert_eq!(light.program(json!({ "program": "disco" })), Err("rejected:invalid_program".into()));
+        assert_eq!(light.program(json!([])), Err("rejected:invalid_body".into()));
+    }
+
+    #[test]
+    fn an_unreachable_dimmer_refuses_who_waits_and_catches_up_for_the_alarm() {
+        let (light, dimmer) = light(Link::Down);
+        assert_eq!(light.failure(), Some(json!("unreachable")));
+        assert_eq!(
+            light.program(json!({ "program": "sunset", "duration_ms": 600_000 })),
+            Err("light_unavailable".into())
+        );
+        assert_eq!(light.program(json!({ "program": "disco" })), Err("rejected:invalid_program".into()));
+
+        // The wake session does not ask: its dawn is taken.
+        light.start_program(json!({ "program": "dawn", "duration_ms": 600_000 }));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(dimmer.sent.lock().unwrap().is_empty());
+
+        dimmer.set_link(Link::Up);
+        wait_for("the dawn once back", || !dimmer.sent.lock().unwrap().is_empty());
+        assert!(matches!(dimmer.sent.lock().unwrap()[0], LevelCommand::Move { transition_ds: 10, .. }));
+        assert_eq!(light.failure(), None);
+    }
+
+    #[test]
+    fn a_level_is_tried_whatever_the_ceilings() {
+        let (light, dimmer) = light(Link::Up);
+        assert_eq!(light.test(&body(json!({ "percent": 0 }))), Err("invalid_body"));
+        light.test(&body(json!({ "percent": 100 }))).unwrap();
+        assert_eq!(*dimmer.sent.lock().unwrap(), vec![LevelCommand::Move { level: 254, transition_ds: 5 }]);
+        assert!(light.busy());
+
+        dimmer.set_link(Link::Down);
+        assert_eq!(light.test(&body(json!({ "percent": 50 }))), Err("light_unavailable"));
+    }
+
+    #[test]
+    fn pairing_reads_its_request_and_refuses_during_an_alarm() {
+        let (light, dimmer) = light(Link::Unpaired);
+        assert!(!light.in_place());
+        assert_eq!(light.test(&body(json!({ "percent": 50 }))), Err("dimmer_not_paired"));
+        assert_eq!(light.pair(&body(json!({})), false), Err("invalid_body"));
+        assert_eq!(light.pair(&body(json!({ "code": "3497-011-2332", "transport": "zigbee" })), false), Err("invalid_body"));
+        assert_eq!(light.pair(&body(json!({ "code": "3497-011-2332", "wifi": { "ssid": "home" } })), false), Err("invalid_body"));
+        assert_eq!(light.pair(&body(json!({ "code": "3497-011-2332" })), true), Err("wake_session_active"));
+        assert_eq!(light.pair(&body(json!({ "code": "1234" })), false), Err("invalid_setup_code"));
+
+        light
+            .pair(&body(json!({ "code": "3497-011-2332", "wifi": { "ssid": "home", "passphrase": "secret" } })), false)
+            .unwrap();
+        assert_eq!(
+            *dimmer.pairs.lock().unwrap(),
+            vec![("3497-011-2332".to_string(), "auto", Some(("home".to_string(), "secret".to_string())))]
+        );
+        assert!(light.in_place());
+        assert_eq!(light.dto()["link"], "up");
+
+        light.remove().unwrap();
+        assert!(!light.in_place());
+        assert_eq!(light.remove(), Err("dimmer_not_paired"));
+    }
+}

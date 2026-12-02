@@ -19,6 +19,8 @@ use tokio::sync::watch;
 use crate::audio::AudioSink;
 use crate::clock::Clock;
 use crate::events::EventStream;
+use crate::dimmer_light::{DimmerEvent, DimmerLight};
+use crate::dimmer_settings;
 use crate::guide_light::GuideLight;
 use crate::night_radio::{self, NightRadio, Rfkill};
 use crate::pi::{self, Evening, Pi};
@@ -60,6 +62,8 @@ pub struct Host {
     sounds: Arc<Sounds>,
     audio: Arc<AudioSink>,
     light: RoomLight,
+    /// The Matter dimmer that takes the strip's place once paired (ACC-005).
+    dimmer: Option<Arc<DimmerLight>>,
     audio_target: watch::Sender<AudioTarget>,
     started: Instant,
     event_log: EventLog,
@@ -98,6 +102,7 @@ impl Host {
         sounds: Arc<Sounds>,
         audio: Arc<AudioSink>,
         light: Option<Arc<GuideLight>>,
+        dimmer: Option<Arc<DimmerLight>>,
     ) -> Arc<Self> {
         let file = V1File::new(&config.data);
         let now = Utc::now();
@@ -131,7 +136,11 @@ impl Host {
             events,
             sounds,
             audio,
-            light: RoomLight::new(light),
+            light: match &dimmer {
+                Some(dimmer) => RoomLight::new(light).with_substitute(dimmer.clone()),
+                None => RoomLight::new(light),
+            },
+            dimmer,
             audio_target,
             started: Instant::now(),
             lora: OnceLock::new(),
@@ -141,8 +150,41 @@ impl Host {
             let ctx = host.context();
             inner.device.set_extra_sounds(host.imported_sound_ids());
             inner.device.refresh_schedule(&ctx);
+            if let Some(dimmer) = &host.dimmer {
+                dimmer.set_config(dimmer_settings::config(inner.extra.settings.get("light_dimmer")));
+                let listener = Arc::downgrade(&host);
+                dimmer.on_event(Box::new(move |event| {
+                    if let Some(host) = listener.upgrade() {
+                        host.dimmer_event(event);
+                    }
+                }));
+            }
         }
         host
+    }
+
+    /// A pairing ended or the dimmer's status changed. Called from the
+    /// Matter thread or from within a command: the device is not touched.
+    fn dimmer_event(&self, event: DimmerEvent) {
+        let log = |code: &str, severity: &'static str, payload: Value| {
+            self.event_log.emit(
+                code,
+                Attrs { source: Some("matter_light"), severity: Some(severity), payload, ..Attrs::default() },
+                Utc::now(),
+                self.monotonic_ms(),
+            );
+        };
+        match event {
+            DimmerEvent::Changed => {}
+            DimmerEvent::Paired => {
+                // The dimmer is the light of the room from now on.
+                self.light.strip_off();
+                log("matter_light_paired", "info", json!({}));
+            }
+            DimmerEvent::Removed => log("matter_light_removed", "info", json!({})),
+            DimmerEvent::PairingFailed(reason) => log("matter_light_failed", "warning", json!({ "reason": reason })),
+        }
+        self.events.publish(robine_api::STATE_CHANGED, None);
     }
 
     fn imported_sound_ids(&self) -> Vec<String> {
@@ -183,6 +225,7 @@ impl Host {
                 extra,
                 night_radio,
                 light: &self.light,
+                dimmer: self.dimmer.as_deref(),
                 status: &status,
                 clock_trusted: ctx.clock_trusted,
                 monotonic_ms: ctx.monotonic_ms,
@@ -275,6 +318,8 @@ impl Host {
         let mut outcome = inner.device.tick(&ctx);
         let config = night_radio::config(inner.extra.settings.get("night_radio"));
         let session_active = inner.device.active_session_id().is_some();
+        let hold = self.radio_hold(&inner, &config, &ctx);
+        inner.night_radio.set_hold(hold);
         if inner
             .night_radio
             .tick(ctx.monotonic_ms, &config, ctx.now, ctx.clock_trusted, session_active)
@@ -283,6 +328,30 @@ impl Host {
         }
         self.follow_light_link(&mut inner, &ctx);
         self.apply(&mut inner, outcome, &ctx);
+    }
+
+    /// Why the radios must stay on through the quiet window: the dimmer is
+    /// being paired, plays a program, or is about to play an alarm's dawn.
+    fn radio_hold(&self, inner: &Inner, config: &night_radio::Config, ctx: &Context) -> Option<&'static str> {
+        /// The Wi-Fi is back and the dimmer reached again within this long.
+        const BEFORE_ALARM_MS: i64 = 180_000;
+        let dimmer = self.dimmer.as_ref().filter(|_| config.enabled)?;
+        if dimmer.pairing() {
+            return Some("dimmer_pairing");
+        }
+        if !dimmer.paired() {
+            return None;
+        }
+        if dimmer.busy() {
+            return Some("light_program");
+        }
+        let scheduler = inner.device.scheduler_status(ctx);
+        let soon = scheduler["next"].as_object().is_some_and(|next| {
+            next.values()
+                .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at.as_str()?).ok())
+                .any(|at| (0..=BEFORE_ALARM_MS).contains(&(at.with_timezone(&Utc) - ctx.now).num_milliseconds()))
+        });
+        soon.then_some("alarm_soon")
     }
 
     /// `GuideLight.failed/3`: one `guide_light_failed` per outage of the
@@ -351,6 +420,10 @@ impl Host {
         // WakeSession.begin_ringing/1: the breathing and the ambience give
         // the strip and the speaker to the alarm.
         if inner.device.active_session_id().is_some() {
+            // An alarm is not the time to pair a dimmer.
+            if let Some(dimmer) = &self.dimmer {
+                dimmer.cancel_pairing();
+            }
             let mut env = self.evening_env();
             self.evening.lock().unwrap().wake_started(&mut env);
             self.publish_all(env.events);
@@ -444,6 +517,7 @@ impl Host {
             storage_error,
             active_session,
             guide_light: self.light.strip_status(),
+            matter_light: self.dimmer.as_ref().map(|dimmer| dimmer.health()),
             metrics: self.event_log.metrics(),
             authentication: self.auth.status(),
             airplay: self.audio.receiver_status("airplay"),

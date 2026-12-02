@@ -132,6 +132,16 @@ pub fn decide(config: &Config, now: DateTime<Utc>, trusted: bool, session_active
     }
 }
 
+/// What keeps the radios on through the quiet window (ACC-005): the Matter
+/// dimmer is reached over the Wi-Fi, and paired over Bluetooth LE. A hold
+/// only ever turns a `quiet_window` into radios on, under its own reason.
+pub fn held(decision: (bool, &'static str), hold: Option<&'static str>) -> (bool, &'static str) {
+    match (decision, hold) {
+        ((true, _), Some(hold)) => (false, hold),
+        (decision, _) => decision,
+    }
+}
+
 /// `NightRadio.Driver.Rfkill`: soft blocks under `/sys/class/rfkill`.
 pub struct Rfkill {
     root: PathBuf,
@@ -224,6 +234,8 @@ pub struct NightRadio {
     changed_at: Option<DateTime<Utc>>,
     error: Option<Value>,
     last_evaluation_ms: Option<u64>,
+    /// Why the radios stay on through the quiet window, while they must.
+    hold: Option<&'static str>,
 }
 
 impl NightRadio {
@@ -235,6 +247,16 @@ impl NightRadio {
             changed_at: None,
             error: None,
             last_evaluation_ms: None,
+            hold: None,
+        }
+    }
+
+    /// The radios are needed (or no longer): decided again at the next tick,
+    /// without waiting for the interval.
+    pub fn set_hold(&mut self, hold: Option<&'static str>) {
+        if self.hold != hold {
+            self.hold = hold;
+            self.last_evaluation_ms = None;
         }
     }
 
@@ -257,7 +279,7 @@ impl NightRadio {
     /// `apply_decision/1`.
     pub fn evaluate(&mut self, monotonic_ms: u64, config: &Config, now: DateTime<Utc>, trusted: bool, session_active: bool) -> bool {
         self.last_evaluation_ms = Some(monotonic_ms);
-        let (silenced, reason) = decide(config, now, trusted, session_active);
+        let (silenced, reason) = held(decide(config, now, trusted, session_active), self.hold);
         if Some(silenced) == self.silenced && self.error.is_none() {
             self.reason = Some(reason);
             return false;
@@ -360,6 +382,17 @@ mod tests {
         assert!(in_window(&config, paris(1, 0)));
         assert!(!in_window(&config, paris(0, 59)));
         assert!(!in_window(&config, paris(7, 30)));
+    }
+
+    #[test]
+    fn a_hold_keeps_the_radios_on_through_the_quiet_window_only() {
+        let config = window("23:00", "07:00");
+        let quiet = decide(&config, paris(3, 0), true, false);
+        assert_eq!(held(quiet, None), (true, "quiet_window"));
+        assert_eq!(held(quiet, Some("light_program")), (false, "light_program"));
+        // Radios that are on anyway keep their own reason.
+        let day = decide(&config, paris(12, 0), true, false);
+        assert_eq!(held(day, Some("light_program")), (false, "outside_window"));
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub struct Inputs {
     pub storage_error: Option<String>,
     pub active_session: Value,
     pub guide_light: Option<Value>,
+    /// The Matter dimmer (ACC-005), when this build drives one.
+    pub matter_light: Option<Value>,
     pub metrics: Value,
     pub authentication: Value,
     /// `AirPlay.status/0` and `BluetoothAudio.status/0`, when running.
@@ -198,6 +200,7 @@ pub fn snapshot(inputs: Inputs) -> Value {
             .unwrap_or_else(|| json!({ "state": "unavailable", "reason": "not_started" })),
         "camera": { "state": "disabled", "enabled": false },
         "guide_light": inputs.guide_light,
+        "matter_light": inputs.matter_light,
         "storage": { "state": if storage_degraded { "degraded" } else { "available" } },
         "active_session": inputs.active_session,
     })
@@ -222,6 +225,7 @@ mod tests {
             storage_error: None,
             active_session: Value::Null,
             guide_light: None,
+            matter_light: None,
             metrics: json!({}),
             authentication: json!({ "state": "available" }),
             airplay: None,

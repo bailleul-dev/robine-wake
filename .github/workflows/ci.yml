@@ -43,5 +43,11 @@ jobs:
             target
           key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo test --workspace --locked
+      # The daemon without Bluetooth LE commissioning (boards without
+      # Bluetooth) and without any Matter controller.
+      - name: daemon feature sets
+        run: |
+          cargo build --locked -p robine-daemon --no-default-features --features matter
+          cargo build --locked -p robine-daemon --no-default-features
       - name: no_std domain (shared with the ESP32)
         run: cargo build --locked -p robine-api --no-default-features

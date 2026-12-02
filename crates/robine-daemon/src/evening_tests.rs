@@ -27,6 +27,7 @@ struct World {
     speaker: FakeSpeaker,
     light: FakeLight,
     room: RoomLight,
+    dimmer: Option<std::sync::Arc<crate::dimmer_light::DimmerLight>>,
     time: FakeTime,
     _dir: tempfile::TempDir,
 }
@@ -55,6 +56,7 @@ fn world() -> World {
         speaker: FakeSpeaker::default(),
         light: FakeLight::default(),
         room: RoomLight::none(),
+        dimmer: None,
         time: FakeTime::default(),
         _dir: dir,
     }
@@ -67,13 +69,19 @@ impl World {
             extra: &mut self.extra,
             night_radio: &mut self.night_radio,
             light: &self.room,
+            dimmer: self.dimmer.as_deref(),
             status: &self.status,
             clock_trusted: true,
             monotonic_ms: 1_000,
             event_log: &self.log,
             auth: &self.auth,
             evening: &mut self.evening,
-            env: env(&self.speaker, &self.light, &self.log, &self.time),
+            // As the host: the evening sessions reach the light of the room
+            // once a dimmer is there, the bare fake strip otherwise.
+            env: match &self.dimmer {
+                Some(_) => env(&self.speaker, &self.room, &self.log, &self.time),
+                None => env(&self.speaker, &self.light, &self.log, &self.time),
+            },
         };
         let request = json!({ "v": 1, "op": op, "body": body });
         let (response, outcome) = self.device.handle_with(request.to_string().as_bytes(), &ctx, &mut ext);
@@ -262,4 +270,115 @@ fn the_ceilings_of_the_dimmer_are_set_and_kept() {
     assert_eq!(refused["error"]["code"], "validation_failed");
     assert!(!outcome.persist);
     assert_eq!(w.state()["light_dimmer"]["settings"]["dawn_percent"], 100);
+}
+
+/// A world whose room has a (fake) Matter dimmer, in the given state.
+fn world_with_dimmer(link: crate::dimmer_light::Link) -> (World, std::sync::Arc<crate::dimmer_light::fake::FakeDriver>) {
+    let mut w = world();
+    let (dimmer, driver) = crate::dimmer_light::fake::light(link);
+    w.room = RoomLight::none().with_substitute(dimmer.clone());
+    w.dimmer = Some(dimmer);
+    (w, driver)
+}
+
+#[test]
+fn without_a_dimmer_its_operations_are_not_offered() {
+    let mut w = world();
+    let (capabilities, _) = w.execute("capabilities.get", json!({}));
+    let operations = capabilities["body"]["operations"].as_array().unwrap();
+    assert!(!operations.iter().any(|operation| operation.as_str().unwrap().starts_with("light.dimmer.")));
+    assert!(operations.contains(&json!("settings.light_dimmer.set")));
+
+    let (refused, _) = w.execute("light.dimmer.pair", json!({ "code": "3497-011-2332" }));
+    assert_eq!(refused["error"]["code"], "capability_unavailable");
+    let dimmer = &w.state()["light_dimmer"];
+    assert_eq!(dimmer["paired"], false);
+    assert_eq!(dimmer["transports"], json!([]));
+}
+
+#[test]
+fn a_dimmer_is_paired_takes_the_light_and_is_removed() {
+    use crate::dimmer_light::Link;
+    let (mut w, driver) = world_with_dimmer(Link::Unpaired);
+    let (capabilities, _) = w.execute("capabilities.get", json!({}));
+    let operations = capabilities["body"]["operations"].as_array().unwrap();
+    assert!(operations.contains(&json!("light.dimmer.pair")));
+    assert!(!operations.contains(&json!("light.program")), "no light until the dimmer is paired");
+    assert_eq!(w.state()["light_dimmer"]["link"], "unpaired");
+    assert_eq!(w.state()["light_dimmer"]["transports"], json!(["ip", "ble"]));
+
+    let (refused, _) = w.execute("light.dimmer.pair", json!({ "code": "1234" }));
+    assert_eq!(refused["error"]["code"], "invalid_setup_code");
+    let (paired, _) = w.execute("light.dimmer.pair", json!({ "code": "3497-011-2332" }));
+    assert_eq!(paired["status"], "ok");
+    assert_eq!(paired["body"]["paired"], true);
+    assert_eq!(paired["body"]["settings"]["sunset_percent"], 30);
+    assert!(!paired.to_string().contains("3497"), "the setup code is not echoed");
+
+    // The dimmer is the light of the room.
+    let (capabilities, _) = w.execute("capabilities.get", json!({}));
+    assert!(capabilities["body"]["operations"].as_array().unwrap().contains(&json!("light.program")));
+    let (sunset, _) = w.execute("light.program", json!({ "program": "sunset", "duration_ms": 600_000 }));
+    assert_eq!(sunset["status"], "ok", "{sunset}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while driver.sent.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the sunset never reached the dimmer");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (got, _) = w.execute("light.get", json!({}));
+    assert_eq!(got["body"]["program"], "sunset");
+
+    // A lower ceiling is the dimmer's at once.
+    let (set, _) = w.execute("settings.light_dimmer.set", json!({ "sunset_percent": 5 }));
+    assert_eq!(set["body"]["paired"], true);
+
+    let (tested, _) = w.execute("light.dimmer.test", json!({ "percent": 40 }));
+    assert_eq!(tested["status"], "ok");
+    let (refused, _) = w.execute("light.dimmer.pair", json!({ "code": "3497-011-2332" }));
+    assert_eq!(refused["error"]["code"], "dimmer_already_paired");
+
+    let (removed, _) = w.execute("light.dimmer.remove", json!({}));
+    assert_eq!(removed["body"]["paired"], false);
+    let (refused, _) = w.execute("light.dimmer.remove", json!({}));
+    assert_eq!(refused["error"]["code"], "dimmer_not_paired");
+    let (refused, _) = w.execute("light.program", json!({ "program": "off" }));
+    assert_eq!(refused["error"]["code"], "capability_unavailable");
+}
+
+#[test]
+fn an_unreachable_dimmer_refuses_a_program_without_delay() {
+    use crate::dimmer_light::Link;
+    let (mut w, _driver) = world_with_dimmer(Link::Down);
+    let (refused, _) = w.execute("light.program", json!({ "program": "sunset", "duration_ms": 600_000 }));
+    assert_eq!(refused["error"]["code"], "light_unavailable");
+    assert_eq!(w.state()["light_dimmer"]["link"], "down");
+}
+
+#[test]
+fn a_factory_reset_forgets_the_dimmer() {
+    use crate::dimmer_light::Link;
+    let (mut w, _driver) = world_with_dimmer(Link::Up);
+    assert_eq!(w.state()["light_dimmer"]["paired"], true);
+    let (reset, _) = w.execute("device.factory_reset", json!({ "confirm": true }));
+    if reset["status"] == "ok" {
+        assert_eq!(w.state()["light_dimmer"]["paired"], false);
+    } else {
+        // The confirmation the reset wants is its own subject: the hook is.
+        let mut out = Outcome::default();
+        let mut ext = Pi {
+            extra: &mut w.extra,
+            night_radio: &mut w.night_radio,
+            light: &w.room,
+            dimmer: w.dimmer.as_deref(),
+            status: &w.status,
+            clock_trusted: true,
+            monotonic_ms: 1_000,
+            event_log: &w.log,
+            auth: &w.auth,
+            evening: &mut w.evening,
+            env: env(&w.speaker, &w.light, &w.log, &w.time),
+        };
+        robine_api::Extension::factory_reset(&mut ext, &mut out);
+        assert_eq!(w.state()["light_dimmer"]["paired"], false);
+    }
 }

@@ -2316,6 +2316,7 @@ dependencies = [
  "mdns-sd",
  "robine-api",
  "robine-core",
+ "robine-matter",
  "robine-ports",
  "serde",
  "serde_json",

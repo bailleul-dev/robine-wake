@@ -124,9 +124,11 @@ fn pairs_drives_restarts_and_forgets_a_dimmer() {
     dimmer.send(LevelCommand::Move { level: 120, transition_ds: 0 });
     wait_for("a command after a restart", 15, || dimmer.status().level == Some(120));
 
+    // Forgotten at once for who asks, then the dimmer is told and the file
+    // removed.
     dimmer.unpair().unwrap();
-    wait_for("the removal", 20, || !dimmer.paired());
-    assert!(seen.try_iter().any(|event| event == Event::Removed));
+    assert!(!dimmer.paired());
+    wait_for("the removal", 20, || seen.try_iter().any(|event| event == Event::Removed));
     assert!(!state_path.exists());
     assert_eq!(dimmer.unpair().unwrap_err(), "dimmer_not_paired");
 }

@@ -47,7 +47,6 @@ impl RoomLight {
     }
 
     /// The light that takes the strip's place while it is `in_place`.
-    #[allow(dead_code)]
     pub fn with_substitute(mut self, substitute: Arc<dyn Substitute>) -> Self {
         self.substitute = Some(substitute);
         self
@@ -86,6 +85,13 @@ impl RoomLight {
             source: "guide_light",
             reason: last_error,
         })
+    }
+
+    /// The strip goes dark: another light took its place.
+    pub fn strip_off(&self) {
+        if let Some(strip) = &self.strip {
+            Light::start_program(&**strip, json!({ "program": "off" }));
+        }
     }
 
     /// `GuideLight.status/0`, for the health report.

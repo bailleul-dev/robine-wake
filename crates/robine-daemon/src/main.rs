@@ -8,7 +8,10 @@ mod bluetooth_audio;
 mod breathing;
 mod cli;
 mod clock;
-#[allow(dead_code)]
+// Without a Matter controller the dimmer light is only its settings.
+#[cfg_attr(not(feature = "matter"), allow(dead_code))]
+mod dimmer_light;
+#[cfg_attr(not(feature = "matter"), allow(dead_code))]
 mod dimmer_program;
 mod dimmer_settings;
 mod event_log;
@@ -20,6 +23,8 @@ mod health;
 mod host;
 mod http;
 mod lora;
+#[cfg(feature = "matter")]
+mod matter_driver;
 mod mcp;
 mod mdns;
 mod meditation_dsp;
@@ -129,6 +134,7 @@ async fn run_daemon(port: u16) {
         sounds,
         audio,
         guide_light::GuideLight::from_env(),
+        dimmer_light(&data),
     );
     host::start_ticker(host.clone());
     lora::start_from_env(&host);
@@ -192,4 +198,22 @@ async fn run_daemon(port: u16) {
     })
     .await
     .expect("http server");
+}
+
+/// The Matter dimmer (ACC-005), when this build drives one. Its pairing lives
+/// beside the daemon's data; `ROBINE_MATTER=off` leaves the strip alone.
+#[cfg(feature = "matter")]
+fn dimmer_light(data: &std::path::Path) -> Option<Arc<dimmer_light::DimmerLight>> {
+    if std::env::var("ROBINE_MATTER").as_deref() == Ok("off") {
+        return None;
+    }
+    let state_path = data.with_file_name("robine_wake_matter.json");
+    Some(dimmer_light::DimmerLight::start(dimmer_settings::config(None), |notify| {
+        matter_driver::start(state_path, notify)
+    }))
+}
+
+#[cfg(not(feature = "matter"))]
+fn dimmer_light(_data: &std::path::Path) -> Option<Arc<dimmer_light::DimmerLight>> {
+    None
 }

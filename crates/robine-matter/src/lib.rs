@@ -291,18 +291,20 @@ impl Dimmer {
         if !self.paired() {
             return Err("dimmer_not_paired");
         }
-        if self.request(Request::Unpair) {
-            return Ok(());
-        }
-        // No Matter thread to tell the dimmer: forgotten on this side at least.
-        store::remove(&self.shared.config.state_path);
+        let told = self.request(Request::Unpair);
+        // Forgotten from now on for whoever asks; the Matter thread tells the
+        // dimmer if it can, removes the file and reports `Removed`.
         self.shared.update(|status| {
             status.link = Link::Unpaired;
             status.device = None;
             status.level = None;
             status.last_error = None;
         });
-        (self.shared.config.notify)(Event::Removed);
+        if !told {
+            // No Matter thread: forgotten on this side at least.
+            store::remove(&self.shared.config.state_path);
+            (self.shared.config.notify)(Event::Removed);
+        }
         Ok(())
     }
 

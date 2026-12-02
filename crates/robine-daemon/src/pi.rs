@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::ambience::{self, LightAmbience};
 use crate::breathing::{self, Breathing};
+use crate::dimmer_light::{self, DimmerLight};
 use crate::dimmer_settings;
 use crate::room_light::RoomLight;
 use crate::night_radio::{self, NightRadio};
@@ -41,6 +42,11 @@ pub const OPERATIONS: &[&str] = &[
     "light.program",
     "light.get",
     "light.ambience.volume",
+    "light.dimmer.status",
+    "light.dimmer.pair",
+    "light.dimmer.pairing.cancel",
+    "light.dimmer.remove",
+    "light.dimmer.test",
     "remote_button.status",
     "remote_button.pairing.begin",
     "remote_button.pair",
@@ -50,6 +56,10 @@ pub const OPERATIONS: &[&str] = &[
 ];
 
 const LIGHT_OPERATIONS: &[&str] = &["light.program", "light.get", "light.ambience.volume"];
+
+/// Offered by a build that drives a Matter dimmer (ACC-005).
+const DIMMER_OPERATIONS: &[&str] =
+    &["light.dimmer.status", "light.dimmer.pair", "light.dimmer.pairing.cancel", "light.dimmer.remove", "light.dimmer.test"];
 
 /// Everything outside the device the payloads read, gathered by the host.
 pub struct Status {
@@ -67,6 +77,8 @@ pub struct Pi<'a> {
     pub extra: &'a mut Extra,
     pub night_radio: &'a mut NightRadio,
     pub light: &'a RoomLight,
+    /// The Matter dimmer, when this build drives one.
+    pub dimmer: Option<&'a DimmerLight>,
     pub status: &'a Status,
     pub clock_trusted: bool,
     pub monotonic_ms: u64,
@@ -161,11 +173,49 @@ impl Pi<'_> {
         self.extra.settings.insert("light_dimmer".into(), stored);
         out.persist = true;
         publish(out, STATE_CHANGED);
+        if let Some(dimmer) = self.dimmer {
+            dimmer.set_config(dimmer_settings::config(self.extra.settings.get("light_dimmer")));
+        }
         Ok(self.light_dimmer_dto())
     }
 
+    /// `light_dimmer` of the state: the dimmer and its ceilings.
     fn light_dimmer_dto(&self) -> Value {
-        json!({ "settings": dimmer_settings::dto(self.extra.settings.get("light_dimmer")) })
+        let mut dto = self.dimmer.map_or_else(dimmer_light::absent_dto, DimmerLight::dto);
+        dto.insert("settings".into(), dimmer_settings::dto(self.extra.settings.get("light_dimmer")));
+        Value::Object(dto)
+    }
+
+    /// `light.dimmer.*`: the pairing of the dimmer and the trial of a level.
+    fn light_dimmer(
+        &mut self,
+        device: &Device,
+        operation: &str,
+        body: &Map<String, Value>,
+        out: &mut Outcome,
+    ) -> Result<Value, ExtensionError> {
+        let dimmer = self.dimmer.ok_or(ExtensionError::Code("capability_unavailable"))?;
+        match operation {
+            "light.dimmer.pair" => {
+                // The evening sessions keep the strip until the pairing is done.
+                dimmer.pair(body, device.active_session_id().is_some())
+            }
+            "light.dimmer.pairing.cancel" => {
+                dimmer.cancel_pairing();
+                Ok(())
+            }
+            "light.dimmer.remove" => {
+                // What plays on the dimmer ends with it.
+                self.evening.breathing.stop(&mut self.env);
+                self.evening.ambience.stop(&mut self.env);
+                dimmer.remove()
+            }
+            "light.dimmer.test" => dimmer.test(body),
+            _ => Ok(()),
+        }
+        .map_err(ExtensionError::Code)?;
+        publish(out, STATE_CHANGED);
+        Ok(self.light_dimmer_dto())
     }
 
     /// `light.program`, forwarded to the ESP32 (`LightAmbience.start/2`).
@@ -324,6 +374,7 @@ impl Extension for Pi<'_> {
             // camera_enabled: false on the Pi 3 (config/target.exs).
             .filter(|operation| *operation != "camera.calibrate")
             .filter(|operation| self.light.available() || !LIGHT_OPERATIONS.contains(operation))
+            .filter(|operation| self.dimmer.is_some() || !DIMMER_OPERATIONS.contains(operation))
             .collect()
     }
 
@@ -341,6 +392,7 @@ impl Extension for Pi<'_> {
             "camera.calibrate" => Err(ExtensionError::Code("capability_unavailable")),
             "light.program" => self.light_program(device, body),
             "light.get" => light_reply(self.light.get()),
+            operation if DIMMER_OPERATIONS.contains(&operation) => self.light_dimmer(device, operation, body, out),
             "breathing.start" => self.breathing_start(device, body),
             "breathing.volume" => Self::volume_percent(body).and_then(|volume| {
                 self.evening.breathing.set_volume(&mut self.env, Some(volume)).map_err(ExtensionError::Code)
@@ -388,6 +440,12 @@ impl Extension for Pi<'_> {
         out.persist = true;
         self.evening.breathing.stop(&mut self.env);
         self.evening.ambience.stop(&mut self.env);
+        // The dimmer is forgotten, and told so if it can be reached.
+        if let Some(dimmer) = self.dimmer {
+            dimmer.cancel_pairing();
+            let _ = dimmer.remove();
+            dimmer.set_config(dimmer_settings::config(None));
+        }
         if let Err(error) = self.event_log.clear(chrono::Utc::now()) {
             eprintln!("event log: cannot clear: {error}");
         }

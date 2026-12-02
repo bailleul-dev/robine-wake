@@ -44,8 +44,8 @@ impl Range {
     /// The range of a dimmer, `min_level` of the settings first. Whatever
     /// the device and the file say, a lit level fits above the floor.
     pub fn of(device_min: Option<u8>, device_max: Option<u8>, config: &Config) -> Range {
-        let max = device_max.unwrap_or(254).clamp(2, 254);
-        let floor = config.min_level.or(device_min).unwrap_or(1).clamp(1, max - 1);
+        let max = device_max.unwrap_or(Self::FULL.max).clamp(2, Self::FULL.max);
+        let floor = config.min_level.or(device_min).unwrap_or(Self::FULL.floor).clamp(1, max - 1);
         Range { floor, max }
     }
 
@@ -135,14 +135,21 @@ impl Runner {
         self.playing = scene.map(|scene| Playing { scene, last: None, started: false, next_at: 0 });
     }
 
+    /// The dimmer was moved behind the program's back (a test of a level):
+    /// it is told again where it should be, or to turn off.
+    pub fn resync(&mut self) {
+        match &mut self.playing {
+            Some(playing) => {
+                playing.last = None;
+                playing.started = false;
+            }
+            None => self.off_owed = true,
+        }
+    }
+
     /// The program in progress, held ones included.
     pub fn scene(&self) -> Option<&LightScene> {
         self.playing.as_ref().map(|playing| &playing.scene)
-    }
-
-    /// Level of the last command of the program in progress.
-    pub fn level(&self) -> Option<u8> {
-        self.playing.as_ref().and_then(|playing| playing.last)
     }
 
     /// Whether the dimmer still has something to be told soon: a program

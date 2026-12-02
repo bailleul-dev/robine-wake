@@ -35,8 +35,12 @@ BR_MAKE := $(MAKE) -C $(BR_DIR) O=$(OUT) BR2_EXTERNAL=$(TOP)/br-external \
 
 ifeq ($(BOARD),rpi0)
 RUST_TARGET := arm-unknown-linux-musleabihf
+# No Bluetooth on this board: a Matter dimmer is paired over the network only.
+DAEMON_FEATURES ?= matter
 else
 RUST_TARGET := aarch64-unknown-linux-musl
+# The Matter dimmer (ACC-005), commissioned over Bluetooth LE or the network.
+DAEMON_FEATURES ?= matter,matter-ble
 endif
 DAEMON := $(TOP)/target/$(RUST_TARGET)/release/robine-wake
 AUTHORIZED_KEYS ?= $(wildcard $(HOME)/.ssh/id_*.pub)
@@ -93,7 +97,9 @@ savedefconfig: $(OUT)/.config
 
 # The daemon and the AirPlay 2 receiver it supervises (robine-airplayd).
 daemon:
-	cargo build --release --locked --target $(RUST_TARGET) -p robine-daemon -p robine-airplayd
+	cargo build --release --locked --target $(RUST_TARGET) -p robine-daemon \
+		--no-default-features --features "$(DAEMON_FEATURES)"
+	cargo build --release --locked --target $(RUST_TARGET) -p robine-airplayd
 
 # Staging directory installed by the robine-wake Buildroot package.
 dist: daemon
