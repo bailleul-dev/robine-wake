@@ -2,6 +2,9 @@ import Config
 
 config :logger, level: :warning
 
+# Spans are exported as they end, so that tests can receive them.
+config :opentelemetry, processors: [{:otel_simple_processor, %{}}]
+
 config :robine_wake, RobineWakeDevWeb.Endpoint, server: false
 
 config :robine_wake,

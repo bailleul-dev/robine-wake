@@ -15,7 +15,7 @@ DSP_SEED ?= 0x524F4249
 DSP_LAYER ?= rain
 DSP_OUTPUT ?=
 DSP_METRICS ?=
-# Demo image (Dockerfile at the root), pushed to the cluster registry and
+# Demo image (./Dockerfile, built from the repository root), pushed to the cluster registry and
 # rolled out by ../silo01 (`make robine-wake-demo-deploy` there). Releases are
 # demo-v* tags (`make demo-release RELEASE=demo-v0.2.0`): their CI builds and
 # pushes the image and robine-actions rolls it out.
@@ -106,7 +106,7 @@ burn-sd: verify-firmware
 docker-build-and-push:
 	@test -z "$$(git status --porcelain)" || \
 		{ echo "Uncommitted changes: commit first, the image must match a commit." >&2; exit 1; }
-	docker buildx build --platform $(DEMO_PLATFORM) -t $(DEMO_REGISTRY):$(COMMIT) -t $(DEMO_REGISTRY):$(VERSION) --push .
+	docker buildx build --platform $(DEMO_PLATFORM) -t $(DEMO_REGISTRY):$(COMMIT) -t $(DEMO_REGISTRY):$(VERSION) --push -f Dockerfile ../..
 	@echo "Pushed $(DEMO_REGISTRY):$(VERSION) ($(COMMIT))"
 
 # The tag docker-build-and-push uses (for ../silo01's make robine-wake-demo-deploy).

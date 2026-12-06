@@ -1,7 +1,9 @@
 # Demo deployment: docker compose up -d, then open http://<host>:8080/demo
 services:
   robine-wake-demo:
-    build: .
+    build:
+      context: ../..
+      dockerfile: legacy/elixir/Dockerfile
     image: robine-wake-demo
     restart: unless-stopped
     ports:
@@ -10,6 +12,8 @@ services:
       ROBINE_DEMO_ACCESS_CODE: ${ROBINE_DEMO_ACCESS_CODE:?set an access code in .env}
       ROBINE_DEMO_SECRET: ${ROBINE_DEMO_SECRET:-}
       ROBINE_DEMO_RESET_HOURS: ${ROBINE_DEMO_RESET_HOURS:-6}
+      LOG_FORMAT: ${LOG_FORMAT:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     volumes:
       - robine-demo-data:/app/data
 

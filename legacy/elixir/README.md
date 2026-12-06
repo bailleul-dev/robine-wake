@@ -98,8 +98,11 @@ With Docker (set `ROBINE_DEMO_ACCESS_CODE` in `.env`):
 docker compose up -d --build
 ```
 
-The image uses the committed web build in `priv/web`; run `make expo-web`
-first to refresh it. See the
+The image is built from the repository root and uses the committed web build
+in `assets/web` (`--build-context web=<dir>` replaces it). `LOG_FORMAT=json`
+writes one JSON object per line, and `OTEL_EXPORTER_OTLP_ENDPOINT` (with
+`OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`) sends one trace span per
+request over OTLP/HTTP. See the
 [demo deployment section](docs/specs/80/002-host-hardware-emulator/spec.md#demo-deployment).
 
 The public instance runs in the k3s cluster managed by `../silo01`, like the

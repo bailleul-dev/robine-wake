@@ -139,8 +139,18 @@ Security limits of a shared instance:
 - the Hardware Lab stays on loopback;
 - every visitor shares the same state, which the periodic reset bounds.
 
+`RobineWakeDemoWeb.Traced` wraps the public port: one server span and one log
+line per request, named by the route template and never by the path, the
+caller's `traceparent` continued. Health probes and the streams held open are
+left out. The demo has no database and calls no other service. With
+`LOG_FORMAT=json` the logs are one JSON object per line, those of a request
+carrying its `trace_id` and `span_id`; spans leave over OTLP/HTTP only when
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set. The OpenTelemetry dependencies are host
+only: none is part of the firmware.
+
 Release `robine_wake_demo` (plain OTP, no Nerves steps); `Dockerfile` and
-`docker-compose.yml` at the repository root.
+`docker-compose.yml` in `legacy/elixir/`, the image built from the repository
+root.
 
 This emulator accelerates development but does not replace electrical, mechanical,
 thermal, acoustic, power-loss, or overnight hardware acceptance.

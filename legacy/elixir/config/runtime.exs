@@ -49,6 +49,16 @@ if host_target? and System.get_env("ROBINE_DEMO") in ["1", "true"] do
   demo_secret =
     System.get_env("ROBINE_DEMO_SECRET") || Base.encode64(:crypto.strong_rand_bytes(32))
 
+  # Traces leave over OTLP/HTTP only when an endpoint is given; the exporter
+  # reads the standard `OTEL_*` variables itself.
+  config :opentelemetry,
+    traces_exporter:
+      if(System.get_env("OTEL_EXPORTER_OTLP_ENDPOINT") in [nil, ""], do: :none, else: :otlp)
+
+  if System.get_env("LOG_FORMAT") == "json" do
+    config :logger, :default_handler, formatter: {RobineWakeDemoWeb.JsonLog, %{}}
+  end
+
   config :robine_wake,
     clock: RobineWakeDev.Clock.Scaled,
     guide_light: [driver: RobineWake.GuideLight.Driver.Emulated],
@@ -65,9 +75,10 @@ if host_target? and System.get_env("ROBINE_DEMO") in ["1", "true"] do
     demo_children: [
       RobineWakeDev.VirtualRemote,
       RobineWakeDev.Demo,
+      RobineWakeDemoWeb.Traced,
       {Bandit,
        scheme: :http,
-       plug: RobineWakeDemoWeb.Router,
+       plug: RobineWakeDemoWeb.Traced,
        ip: {0, 0, 0, 0},
        port: parse_integer.("PORT", 8080)}
     ]

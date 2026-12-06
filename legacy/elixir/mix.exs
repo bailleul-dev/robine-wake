@@ -49,6 +49,11 @@ defmodule RobineWake.MixProject do
       {:phoenix_html, "~> 4.3", targets: :host},
       {:phoenix_live_view, "~> 1.2.0", targets: :host},
       {:websock_adapter, "~> 0.5", targets: :host},
+      # Traces of the public demo (never in the firmware). The exporter comes
+      # first: it must be started before the SDK.
+      {:opentelemetry_exporter, "~> 1.8", targets: :host},
+      {:opentelemetry, "~> 1.5", targets: :host},
+      {:opentelemetry_api, "~> 1.4", targets: :host},
       {:lazy_html, ">= 0.1.0", only: :test, targets: :host},
       {:excoveralls, "~> 0.18", only: :test},
       {:stream_data, "~> 1.2", only: :test},
@@ -87,7 +92,11 @@ defmodule RobineWake.MixProject do
       include_erts: true,
       steps: [:assemble],
       strip_beams: true,
-      applications: [robine_wake: :permanent]
+      applications: [
+        opentelemetry_exporter: :permanent,
+        opentelemetry: :temporary,
+        robine_wake: :permanent
+      ]
     ]
   end
 

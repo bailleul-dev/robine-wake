@@ -2,14 +2,24 @@
 # The product app (priv/web, built by `make expo-web`) and the 3D room are
 # served side by side at /demo. See README "Demo mode".
 #
-#   docker build -t robine-wake-demo .
-#   docker run -p 8080:8080 -e ROBINE_DEMO_ACCESS_CODE=... -v robine-demo:/app/data robine-wake-demo
+# Built from the repository root, which holds the web build, the sounds and the
+# room the demo serves:
+#
+#   docker build -f legacy/elixir/Dockerfile -t robine-wake-demo .
+#
+# `--build-context web=<dir>` replaces the embedded web app (assets/web).
+#
+   docker run -p 8080:8080 -e ROBINE_DEMO_ACCESS_CODE=... -v robine-demo:/app/data robine-wake-demo
 #
 # The runtime image must use the same Debian release as the builder (the
 # release ships the builder's ERTS).
 
 ARG BUILDER_IMAGE=elixir:1.20.2-otp-29
 ARG RUNTIME_IMAGE=debian:trixie-slim
+
+# The web app embedded in the release.
+FROM scratch AS web
+COPY assets/web /
 
 FROM ${BUILDER_IMAGE} AS build
 
@@ -26,18 +36,20 @@ WORKDIR /src
 
 RUN mix local.hex --force && mix local.rebar --force && mix archive.install hex nerves_bootstrap --force
 
-COPY mix.exs mix.lock ./
+COPY legacy/elixir/mix.exs legacy/elixir/mix.lock ./
 # Mix loads every path dependency to fetch deps for all targets, even the
 # rpi3 system that the host target never compiles: its project needs VERSION.
-COPY nerves_system_rpi3/mix.exs nerves_system_rpi3/VERSION nerves_system_rpi3/
-COPY nerves_system_rpi0/mix.exs nerves_system_rpi0/VERSION nerves_system_rpi0/
-COPY config config
+COPY legacy/elixir/nerves_system_rpi3/mix.exs legacy/elixir/nerves_system_rpi3/VERSION nerves_system_rpi3/
+COPY legacy/elixir/nerves_system_rpi0/mix.exs legacy/elixir/nerves_system_rpi0/VERSION nerves_system_rpi0/
+COPY legacy/elixir/config config
 RUN mix deps.get --only prod && mix deps.compile
 
-COPY lib lib
-COPY lib_host lib_host
-COPY priv priv
-COPY rel rel
+COPY legacy/elixir/lib lib
+COPY legacy/elixir/lib_host lib_host
+# priv/web and priv/sounds are links to assets/ in the repository.
+COPY assets/sounds priv/sounds
+COPY --from=web / priv/web
+COPY legacy/elixir/rel rel
 RUN mix release robine_wake_demo
 
 FROM ${RUNTIME_IMAGE}

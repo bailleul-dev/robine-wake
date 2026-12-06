@@ -1,0 +1,16 @@
+# The build context is the repository root: only what the demo image copies.
+*
+!assets/sounds
+!assets/web
+!hardware/robine_enclosure/soundbar/viewer
+!legacy/elixir/mix.exs
+!legacy/elixir/mix.lock
+!legacy/elixir/config
+!legacy/elixir/lib
+!legacy/elixir/lib_host
+!legacy/elixir/rel
+!legacy/elixir/nerves_system_rpi3/mix.exs
+!legacy/elixir/nerves_system_rpi3/VERSION
+!legacy/elixir/nerves_system_rpi0/mix.exs
+!legacy/elixir/nerves_system_rpi0/VERSION
+**/.DS_Store
