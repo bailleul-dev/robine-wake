@@ -425,7 +425,13 @@ impl Device {
         }
 
         if alarm.enabled && alarm.one_shot_date.is_none() {
-            if let Some(next) = alarm.next_occurrence(entry.scheduled_for + Duration::seconds(1)) {
+            // Never from before the catch-up window `refresh` uses: after a
+            // clock jump (a Pi booting in 1970, then NTP) walking the
+            // occurrences one by one records a missed session per day and
+            // publishes `state.changed` on every tick for hours.
+            let from = (entry.scheduled_for + Duration::seconds(1))
+                .max(ctx.now - Duration::seconds(CATCH_UP_SECONDS + alarm.prewake_seconds));
+            if let Some(next) = alarm.next_occurrence(from) {
                 self.schedule.push(entry_for(&alarm, next.with_timezone(&Utc)));
             }
         }
