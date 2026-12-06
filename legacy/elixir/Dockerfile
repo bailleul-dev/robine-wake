@@ -9,7 +9,7 @@
 #
 # `--build-context web=<dir>` replaces the embedded web app (assets/web).
 #
-   docker run -p 8080:8080 -e ROBINE_DEMO_ACCESS_CODE=... -v robine-demo:/app/data robine-wake-demo
+#   docker run -p 8080:8080 -e ROBINE_DEMO_ACCESS_CODE=... -v robine-demo:/app/data robine-wake-demo
 #
 # The runtime image must use the same Debian release as the builder (the
 # release ships the builder's ERTS).
