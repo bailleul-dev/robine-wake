@@ -90,10 +90,10 @@ compilé avec `matter` :
 | `light.dimmer.pair` | `code` (QR `MT:…` ou code à 11/21 chiffres), `transport` (`auto`, `ble`, `ip`), `wifi` (`ssid`, `passphrase`), `address`, `endpoint` | Répond tout de suite ; l'avancement est dans l'état |
 | `light.dimmer.pairing.cancel` | — | Abandonne l'appairage en cours |
 | `light.dimmer.remove` | — | Oublie le variateur ; le ruban reprend la main |
-| `light.dimmer.test` | `percent` (1 à 100) | Tient ce niveau 10 s, hors plafonds |
+| `light.dimmer.test` | `percent` (1 à 100) ; ou, pour l'étalonnage, `level` (1 à 254, niveau brut) avec `from_off` (éteindre d'abord) ou `kick` (niveau d'allumage si la lampe est noire) | Tient le pourcentage 10 s, hors plafonds ; le niveau brut 2 min |
 | `light.dimmer.set` | `percent` (0 à 100, 0 éteint), ou `on: true` (allume au niveau de l'heure, comme l'interrupteur) | Règle la lampe à la main, hors plafonds ; arrête le programme en cours et tient ce niveau jusqu'au suivant (`manual_percent` dans l'état) |
 | `light.dimmer.status` | — | L'état `light_dimmer` |
-| `settings.light_dimmer.set` | `sunset_percent`, `breathing_percent`, `dawn_percent`, `min_level`, `breathing_style`, `evening_start`, `evening_end` (HH:MM), `timezone` | Plafonds par programme, et soirée de l'interrupteur |
+| `settings.light_dimmer.set` | `sunset_percent`, `breathing_percent`, `dawn_percent`, `min_level`, `start_level`, `curve` (trois niveaux croissants), `breathing_style`, `evening_start`, `evening_end` (HH:MM), `timezone` | Plafonds par programme, et soirée de l'interrupteur |
 
 Seul `code` est requis pour appairer. Avec `auto`, le variateur est cherché
 6 s sur le réseau, puis en Bluetooth LE. Sans champ `wifi`, il reçoit le réseau
@@ -102,7 +102,7 @@ du Pi, lu dans `/data/network/wpa_supplicant.conf` puis
 
 État `light_dimmer` : `paired`, `link` (`unpaired`, `connecting`, `up`,
 `down`), `transports`, `pairing` (`stage`, `error`, `detail`), `device`,
-`level`, `settings`. Étapes : `preparing`, `scanning`, `pase`,
+`level`, `percent` (la luminosité sur la courbe de la lampe), `settings`. Étapes : `preparing`, `scanning`, `pase`,
 `commissioning`, `wifi_sending`, `wifi_joining`, `case`, `done`, `failed`.
 
 Erreurs : `invalid_setup_code`, `dimmer_not_found`, `dimmer_ambiguous`,
@@ -120,6 +120,28 @@ variateur répond `NetworkNotFound` à `ConnectNetwork`, rendu en
 `wifi_network_not_visible`) ; pas de refus `bluetooth_audio_streaming` (le
 daemon ne sait pas si un flux joue, la fenêtre BLE coupe la musique) ; pas de
 réglage `switch_on_percent`.
+
+## Étalonnage de la lampe
+
+Une lampe à LED derrière un variateur secteur reste souvent noire dans le bas
+de la plage, s'allume plus haut qu'elle ne tient, et ne suit pas le niveau en
+proportion. Trois réglages la décrivent :
+
+- `min_level` : dernier niveau noir ; la lumière la plus faible est juste
+  au-dessus.
+- `start_level` : niveau nécessaire pour s'allumer depuis le noir. Une
+  commande plus faible vers une lampe noire passe d'abord par lui pendant
+  0,8 s ; l'`OnLevel` de l'interrupteur ne descend jamais sous lui. C'est la
+  seule exception à `ACC-005.2`.
+- `curve` : niveaux qui paraissent à 25, 50 et 75 % entre la plus faible et la
+  plus forte lumière. Les pourcentages (plafonds, programmes, réglage à la
+  main) suivent des segments droits entre ces points ; sans courbe, le niveau
+  est proportionnel, comme avant.
+
+La carte « Variateur Matter » les mesure à l'œil, sans instrument : allumage
+depuis le noir, minimum stable, puis trois comparaisons « à mi-chemin ».
+
+Non vérifié sur la lampe réelle : la durée de 0,8 s suffit-elle à l'amorcer ?
 
 ## Exigences
 

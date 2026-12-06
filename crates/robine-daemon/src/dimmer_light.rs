@@ -92,6 +92,12 @@ pub enum DimmerEvent {
 
 /// How long `light.dimmer.test` holds its level.
 const TEST_MS: u64 = 10_000;
+/// How long a level tried for the calibration is held: time to look at it.
+const CALIBRATION_MS: u64 = 120_000;
+/// A lamp told to light up below what it needs is first given that, this long.
+const KICK_MS: u64 = 800;
+/// A lamp tried from dark stays off this long first.
+const DARK_MS: u64 = 2_000;
 /// `test_until` of a level set by hand: held until a program replaces it.
 const HELD: u64 = u64::MAX;
 /// How often the level of the switch is looked at again: the evening starts
@@ -105,6 +111,8 @@ struct State {
     test_until: Option<u64>,
     /// The share set by hand with `light.dimmer.set`, 0 for off.
     manual_percent: Option<u8>,
+    /// The command that follows the one just sent, and when.
+    follow: Option<(u64, LevelCommand)>,
     /// Something changed: the thread must look again.
     kicked: bool,
 }
@@ -132,7 +140,7 @@ impl DimmerLight {
             });
             DimmerLight {
                 driver: driver(notify),
-                state: Mutex::new(State { runner: Runner::default(), config, test_until: None, manual_percent: None, kicked: false }),
+                state: Mutex::new(State { runner: Runner::default(), config, test_until: None, manual_percent: None, follow: None, kicked: false }),
                 wake: Condvar::new(),
                 started: Instant::now(),
                 on_event: OnceLock::new(),
@@ -181,13 +189,22 @@ impl DimmerLight {
         if status.link != Link::Unpaired {
             let range = Range::of(status.min_level, status.max_level, &state.config);
             let percent = state.config.switch_percent(chrono::Utc::now());
-            self.driver.set_on_level(range.level(1.0, percent));
+            self.driver.set_on_level(range.switch_level(percent));
+        }
+        match state.follow {
+            _ if status.link != Link::Up => state.follow = None,
+            Some((at, command)) if now >= at => {
+                state.follow = None;
+                self.driver.send(command);
+            }
+            _ => {}
         }
         let wake = match (status.link, state.test_until) {
             (Link::Unpaired, _) => {
                 state.runner = Runner::default();
                 state.test_until = None;
                 state.manual_percent = None;
+                state.follow = None;
                 None
             }
             (_, Some(HELD)) => None,
@@ -202,11 +219,12 @@ impl DimmerLight {
                 let config = state.config;
                 let (command, wake) = state.runner.next(now, link == Link::Up, range, &config);
                 if let Some(command) = command {
-                    self.driver.send(command);
+                    self.drive(&mut state, status.level, range, command);
                 }
                 wake
             }
         };
+        let wake = [wake, state.follow.map(|(at, _)| at)].into_iter().flatten().min();
         if !state.kicked {
             let sleep = wake.map_or(Duration::from_secs(3_600), |wake| Duration::from_millis(wake.saturating_sub(now)));
             let sleep = if status.link == Link::Unpaired { sleep } else { sleep.min(SWITCH_EVERY) };
@@ -215,6 +233,30 @@ impl DimmerLight {
             }
         }
         state.kicked = false;
+    }
+
+    /// Sends `command`, lighting the lamp first when it is dark and told to
+    /// go below what it needs to light up. `level` is where it is.
+    fn drive(&self, state: &mut State, level: Option<u8>, range: Range, command: LevelCommand) {
+        let LevelCommand::Move { level: target, .. } = command else {
+            state.follow = None;
+            self.driver.send(command);
+            return;
+        };
+        // Still lighting up: only where it goes next changes.
+        if let Some((at, LevelCommand::Move { .. })) = state.follow {
+            state.follow = Some((at, command));
+            return;
+        }
+        state.follow = None;
+        let dark = level.is_none_or(|level| level <= range.floor);
+        match range.start {
+            Some(start) if dark && target < start => {
+                self.driver.send(LevelCommand::Move { level: start, transition_ds: 0 });
+                state.follow = Some((self.now_ms() + KICK_MS, command));
+            }
+            _ => self.driver.send(command),
+        }
     }
 
     pub fn set_config(&self, config: Config) {
@@ -249,6 +291,18 @@ impl DimmerLight {
         dto.insert("level".into(), json!(status.level));
         let state = self.state.lock().unwrap();
         dto.insert("manual_percent".into(), json!(state.manual_percent));
+        // How bright the lamp is, on its own curve. Where it says it is wins
+        // over what was asked by hand: it may have been switched at the wall.
+        let range = Range::of(status.min_level, status.max_level, &state.config);
+        let percent = match (status.level, state.manual_percent) {
+            (Some(0), _) => Some(0),
+            (Some(level), Some(manual)) if manual > 0 && [range.level(1.0, manual), range.switch_level(manual)].contains(&level) => {
+                Some(manual)
+            }
+            (Some(level), _) => Some(range.percent(level)),
+            (None, manual) => manual,
+        };
+        dto.insert("percent".into(), json!(percent));
         dto.insert("switch_percent".into(), json!(state.config.switch_percent(chrono::Utc::now())));
         drop(state);
         dto
@@ -313,12 +367,56 @@ impl DimmerLight {
         self.driver.unpair()
     }
 
-    /// `light.dimmer.test`: a level to look at for a few seconds, as a share
-    /// of everything the dimmer can do, whatever the ceilings.
+    /// `light.dimmer.test`: a level to look at for a while. `percent` is a
+    /// brightness of the calibrated lamp, whatever the ceilings, held a few
+    /// seconds. `level` is a raw level of the dimmer, for the calibration:
+    /// from dark with `from_off`, else after `kick` should the lamp be dark.
     pub fn test(&self, body: &Map<String, Value>) -> Result<(), &'static str> {
+        if body.contains_key("level") {
+            return self.try_level(body);
+        }
         let percent = percent(body, 1)?;
         let until = self.now_ms() + TEST_MS;
         self.hold(percent, until, |state| state.manual_percent = None)
+    }
+
+    fn try_level(&self, body: &Map<String, Value>) -> Result<(), &'static str> {
+        let raw = |value: &Value| value.as_u64().filter(|level| (1..=254).contains(level)).map(|level| level as u8);
+        let level = body.get("level").and_then(raw).ok_or("invalid_body")?;
+        let kick = match body.get("kick") {
+            None | Some(Value::Null) => None,
+            Some(kick) => Some(raw(kick).ok_or("invalid_body")?),
+        };
+        let from_off = match body.get("from_off") {
+            None => false,
+            Some(from_off) => from_off.as_bool().ok_or("invalid_body")?,
+        };
+        let status = self.reachable()?;
+        // The calibration being replaced plays no part.
+        let range = Range { start: kick, floor: 0, curve: None, max: status.max_level.unwrap_or(Range::FULL.max) };
+        let mut state = self.state.lock().unwrap();
+        let now = self.now_ms();
+        state.follow = None;
+        if from_off {
+            self.driver.send(LevelCommand::Off);
+            state.follow = Some((now + DARK_MS, LevelCommand::Move { level, transition_ds: 0 }));
+        } else {
+            self.drive(&mut state, status.level, range, LevelCommand::Move { level, transition_ds: 3 });
+        }
+        state.test_until = Some(now + CALIBRATION_MS);
+        state.manual_percent = None;
+        state.kicked = true;
+        self.wake.notify_all();
+        Ok(())
+    }
+
+    fn reachable(&self) -> Result<DriverStatus, &'static str> {
+        let status = self.driver.status();
+        match status.link {
+            Link::Unpaired => Err("dimmer_not_paired"),
+            Link::Up => Ok(status),
+            Link::Connecting | Link::Down => Err("light_unavailable"),
+        }
     }
 
     /// `light.dimmer.set`: a level set by hand, as a share of everything the
@@ -338,18 +436,17 @@ impl DimmerLight {
     /// `light.dimmer.set` with `on`: as with the dimmer's own switch, the lamp
     /// turns on at the level of the hour.
     fn switch_on(&self) -> Result<(), &'static str> {
-        let status = self.driver.status();
-        match status.link {
-            Link::Unpaired => return Err("dimmer_not_paired"),
-            Link::Up => {}
-            Link::Connecting | Link::Down => return Err("light_unavailable"),
-        }
+        let status = self.reachable()?;
         let mut state = self.state.lock().unwrap();
         let percent = state.config.switch_percent(chrono::Utc::now());
         let range = Range::of(status.min_level, status.max_level, &state.config);
         // Written first, should the hour have just turned.
-        self.driver.set_on_level(range.level(1.0, percent));
+        self.driver.set_on_level(range.switch_level(percent));
         self.driver.send(LevelCommand::On);
+        // Dimmer than what lights it: down once it is lit.
+        let target = range.level(1.0, percent);
+        state.follow = (target < range.switch_level(percent))
+            .then(|| (self.now_ms() + KICK_MS, LevelCommand::Move { level: target, transition_ds: 5 }));
         state.runner = Runner::default();
         state.test_until = Some(HELD);
         state.manual_percent = Some(percent);
@@ -359,18 +456,16 @@ impl DimmerLight {
     }
 
     fn hold(&self, percent: u8, until: u64, then: impl FnOnce(&mut State)) -> Result<(), &'static str> {
-        let status = self.driver.status();
-        match status.link {
-            Link::Unpaired => return Err("dimmer_not_paired"),
-            Link::Up => {}
-            Link::Connecting | Link::Down => return Err("light_unavailable"),
-        }
+        let status = self.reachable()?;
         let mut state = self.state.lock().unwrap();
         let range = Range::of(status.min_level, status.max_level, &state.config);
-        self.driver.send(match percent {
+        let command = match percent {
             0 => LevelCommand::Off,
             percent => LevelCommand::Move { level: range.level(1.0, percent), transition_ds: 5 },
-        });
+        };
+        // What was to follow belonged to what this replaces.
+        state.follow = None;
+        self.drive(&mut state, status.level, range, command);
         state.test_until = Some(until);
         then(&mut state);
         state.kicked = true;
@@ -384,6 +479,7 @@ impl DimmerLight {
         let mut state = self.state.lock().unwrap();
         state.test_until = None;
         state.manual_percent = None;
+        state.follow = None;
         state.runner.start(scene);
         state.kicked = true;
         self.wake.notify_all();
@@ -687,6 +783,65 @@ mod tests {
         light.program(json!({ "program": "sunset", "duration_ms": 600_000 })).unwrap();
         assert_eq!(light.dto()["manual_percent"], Value::Null);
         wait_for("the sunset again", || matches!(dimmer.sent.lock().unwrap().last(), Some(LevelCommand::Move { .. })));
+    }
+
+    #[test]
+    fn a_dim_light_from_dark_is_first_given_what_lights_the_lamp() {
+        let (light, dimmer) = light(Link::Up);
+        let stored = crate::dimmer_settings::update(None, &body(json!({ "min_level": 76, "start_level": 140 }))).unwrap();
+        light.set_config(crate::dimmer_settings::config(Some(&stored)));
+        let target = Range::of(None, None, &crate::dimmer_settings::config(Some(&stored))).level(1.0, 10);
+        assert!(target < 140);
+
+        light.set(&body(json!({ "percent": 10 }))).unwrap();
+        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::Move { level: 140, transition_ds: 0 }));
+        wait_for("the level asked", || {
+            dimmer.sent.lock().unwrap().last() == Some(&LevelCommand::Move { level: target, transition_ds: 5 })
+        });
+        assert_eq!(light.dto()["percent"], json!(10));
+
+        // Lit already: straight there.
+        let sent = dimmer.sent.lock().unwrap().len();
+        light.set(&body(json!({ "percent": 5 }))).unwrap();
+        assert_eq!(dimmer.sent.lock().unwrap().len(), sent + 1);
+
+        // Off cancels what was to follow.
+        light.set(&body(json!({ "percent": 0 }))).unwrap();
+        light.set(&body(json!({ "percent": 10 }))).unwrap();
+        light.set(&body(json!({ "percent": 0 }))).unwrap();
+        std::thread::sleep(Duration::from_millis(KICK_MS + 200));
+        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::Off));
+    }
+
+    #[test]
+    fn a_raw_level_is_tried_from_dark_for_the_calibration() {
+        let (light, dimmer) = light(Link::Up);
+        for wrong in [json!({ "level": 0 }), json!({ "level": 255 }), json!({ "level": 9, "from_off": 1 }), json!({ "level": 9, "kick": 0 })] {
+            assert_eq!(light.test(&body(wrong)), Err("invalid_body"));
+        }
+        light.test(&body(json!({ "level": 90, "from_off": true }))).unwrap();
+        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::Off));
+        wait_for("the level from dark", || {
+            dimmer.sent.lock().unwrap().last() == Some(&LevelCommand::Move { level: 90, transition_ds: 0 })
+        });
+        assert!(light.busy());
+
+        // Dark again: lit by the kick given, then down to the level.
+        light.set(&body(json!({ "percent": 0 }))).unwrap();
+        light.test(&body(json!({ "level": 60, "kick": 130 }))).unwrap();
+        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::Move { level: 130, transition_ds: 0 }));
+        wait_for("the level after the kick", || {
+            dimmer.sent.lock().unwrap().last() == Some(&LevelCommand::Move { level: 60, transition_ds: 3 })
+        });
+    }
+
+    #[test]
+    fn a_lamp_switched_off_at_the_wall_does_not_show_lit() {
+        let (light, dimmer) = light(Link::Up);
+        light.set(&body(json!({ "percent": 40 }))).unwrap();
+        assert_eq!(light.dto()["percent"], json!(40));
+        dimmer.status.lock().unwrap().level = Some(0);
+        assert_eq!(light.dto()["percent"], json!(0));
     }
 
     #[test]

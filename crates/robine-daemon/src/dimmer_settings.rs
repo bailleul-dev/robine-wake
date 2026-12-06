@@ -41,6 +41,13 @@ pub struct Config {
     /// Lowest level the lamp holds without flickering, when the dimmer's own
     /// `MinLevel` is too optimistic for it.
     pub min_level: Option<u8>,
+    /// Level the lamp needs to light up from dark, when it is above where it
+    /// stays lit: a LED driver often does not strike where it holds.
+    pub start_level: Option<u8>,
+    /// The levels that look a quarter, half and three quarters of the way
+    /// from the dimmest light to the brightest, as measured by eye: what a
+    /// percentage means on this lamp. `None`: levels in proportion.
+    pub curve: Option<[u8; 3]>,
     pub breathing_style: BreathingStyle,
     /// From when the lamp turned on by its own switch takes the reading
     /// light's level, `sunset_percent`, rather than all of it.
@@ -86,6 +93,8 @@ fn defaults() -> Map<String, Value> {
     map.insert("breathing_percent".into(), json!(10));
     map.insert("dawn_percent".into(), json!(100));
     map.insert("min_level".into(), Value::Null);
+    map.insert("start_level".into(), Value::Null);
+    map.insert("curve".into(), Value::Null);
     map.insert("breathing_style".into(), json!("pulse"));
     map.insert("evening_start".into(), json!("19:00"));
     map.insert("evening_end".into(), json!("07:00"));
@@ -113,6 +122,20 @@ fn level(value: Option<&Value>) -> Option<u8> {
     value.and_then(Value::as_u64).filter(|level| (1..=200).contains(level)).map(|level| level as u8)
 }
 
+/// Any level that lights a lamp.
+fn lit_level(value: Option<&Value>) -> Option<u8> {
+    value.and_then(Value::as_u64).filter(|level| (1..=254).contains(level)).map(|level| level as u8)
+}
+
+/// Three levels, each above the one before.
+fn curve(value: Option<&Value>) -> Option<[u8; 3]> {
+    let [quarter, half, three_quarters] = value?.as_array()?.as_slice() else {
+        return None;
+    };
+    let curve = [lit_level(Some(quarter))?, lit_level(Some(half))?, lit_level(Some(three_quarters))?];
+    (curve[0] < curve[1] && curve[1] < curve[2]).then_some(curve)
+}
+
 /// A value the file holds that no longer validates falls back to its default:
 /// a ceiling never widens because the file was edited by hand.
 pub fn config(stored: Option<&Value>) -> Config {
@@ -124,6 +147,8 @@ pub fn config(stored: Option<&Value>) -> Config {
         breathing_percent: percent_of("breathing_percent"),
         dawn_percent: percent_of("dawn_percent"),
         min_level: level(map.get("min_level")),
+        start_level: lit_level(map.get("start_level")),
+        curve: curve(map.get("curve")),
         breathing_style: map
             .get("breathing_style")
             .and_then(Value::as_str)
@@ -143,7 +168,7 @@ pub fn config(stored: Option<&Value>) -> Config {
 /// object to store, or field errors.
 pub fn update(stored: Option<&Value>, attrs: &Map<String, Value>) -> Result<Value, Map<String, Value>> {
     let mut updated = merged(stored);
-    for key in PERCENTS.into_iter().chain(["min_level", "breathing_style", "evening_start", "evening_end", "timezone"]) {
+    for key in PERCENTS.into_iter().chain(["min_level", "start_level", "curve", "breathing_style", "evening_start", "evening_end", "timezone"]) {
         if let Some(value) = attrs.get(key) {
             updated.insert(key.into(), value.clone());
         }
@@ -156,6 +181,12 @@ pub fn update(stored: Option<&Value>, attrs: &Map<String, Value>) -> Result<Valu
     }
     if !matches!(updated.get("min_level"), None | Some(Value::Null)) && level(updated.get("min_level")).is_none() {
         errors.insert("min_level".into(), json!("must be null or an integer from 1 to 200"));
+    }
+    if !matches!(updated.get("start_level"), None | Some(Value::Null)) && lit_level(updated.get("start_level")).is_none() {
+        errors.insert("start_level".into(), json!("must be null or an integer from 1 to 254"));
+    }
+    if !matches!(updated.get("curve"), None | Some(Value::Null)) && curve(updated.get("curve")).is_none() {
+        errors.insert("curve".into(), json!("must be null or three increasing levels from 1 to 254"));
     }
     if updated.get("breathing_style").and_then(Value::as_str).and_then(BreathingStyle::parse).is_none() {
         errors.insert("breathing_style".into(), json!("must be pulse or steady"));
@@ -186,6 +217,8 @@ pub fn dto(stored: Option<&Value>) -> Value {
         "breathing_percent": config.breathing_percent,
         "dawn_percent": config.dawn_percent,
         "min_level": config.min_level,
+        "start_level": config.start_level,
+        "curve": config.curve,
         "breathing_style": match config.breathing_style {
             BreathingStyle::Pulse => "pulse",
             BreathingStyle::Steady => "steady",
@@ -213,6 +246,8 @@ mod tests {
                 breathing_percent: 10,
                 dawn_percent: 100,
                 min_level: None,
+                start_level: None,
+                curve: None,
                 breathing_style: BreathingStyle::Pulse,
                 evening_start: NaiveTime::from_hms_opt(19, 0, 0).unwrap(),
                 evening_end: NaiveTime::from_hms_opt(7, 0, 0).unwrap(),
@@ -266,6 +301,8 @@ mod tests {
                 "breathing_percent": 10,
                 "dawn_percent": 100,
                 "min_level": 12,
+                "start_level": null,
+                "curve": null,
                 "breathing_style": "steady",
                 "evening_start": "19:00",
                 "evening_end": "07:00",
@@ -286,6 +323,11 @@ mod tests {
             (json!({ "min_level": 0 }), "min_level"),
             (json!({ "min_level": 254 }), "min_level"),
             (json!({ "breathing_style": "strobe" }), "breathing_style"),
+            (json!({ "start_level": 0 }), "start_level"),
+            (json!({ "start_level": 255 }), "start_level"),
+            (json!({ "curve": [10, 20] }), "curve"),
+            (json!({ "curve": [10, 10, 20] }), "curve"),
+            (json!({ "curve": [30, 20, 40] }), "curve"),
         ] {
             let errors = update(None, &attrs(body.clone())).unwrap_err();
             assert_eq!(errors.keys().collect::<Vec<_>>(), vec![field], "{body}");

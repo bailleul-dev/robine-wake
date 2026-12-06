@@ -20,6 +20,10 @@ pub type Dimmer {
     /// What the lamp turns on at from its own switch: the reading light in
     /// the evening, everything in the day.
     switch: Switch,
+    /// The brightest level the dimmer goes to.
+    top: Int,
+    /// Whether the lamp was calibrated.
+    calibrated: Bool,
   )
 }
 
@@ -61,6 +65,8 @@ pub const absent =
       evening_end: "07:00",
       now_percent: 100,
     ),
+    top: 254,
+    calibrated: False,
   )
 
 pub fn paired(dimmer: Dimmer) -> Bool {
@@ -73,6 +79,16 @@ pub fn decoder() -> Decoder(Dimmer) {
   use pairing <- defaulted("pairing", NoPairing, pairing_decoder())
   use manual <- optional("manual_percent", decode.int)
   use level <- optional("level", decode.int)
+  use shown <- optional("percent", decode.int)
+  use top <- defaulted("device", 254, {
+    use top <- defaulted("max_level", 254, decode.int)
+    decode.success(top)
+  })
+  use calibrated <- defaulted("settings", False, {
+    use start <- optional("start_level", decode.int)
+    use curve <- optional("curve", decode.list(decode.int))
+    decode.success(option.is_some(start) || option.is_some(curve))
+  })
   use now_percent <- defaulted("switch_percent", 100, decode.int)
   use #(evening_start, evening_end) <- defaulted(
     "settings",
@@ -100,8 +116,13 @@ pub fn decoder() -> Decoder(Dimmer) {
     link:,
     pairing:,
     ceilings:,
-    percent: option.or(manual, option.map(level, level_percent)),
+    // The clock tells it on the lamp's own curve; an older one does not.
+    percent: shown
+      |> option.or(manual)
+      |> option.or(option.map(level, level_percent)),
     switch: Switch(evening_start:, evening_end:, now_percent:),
+    top: int.clamp(top, 10, 254),
+    calibrated:,
   ))
 }
 

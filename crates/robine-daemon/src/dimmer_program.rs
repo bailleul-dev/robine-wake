@@ -31,45 +31,76 @@ pub enum LevelCommand {
     On,
 }
 
-/// The levels the dimmer accepts: its `MinLevel` (or the setting that
-/// overrides it) and its `MaxLevel`.
+/// The levels the lamp is driven between, and what a percentage means on it:
+/// the dimmer's `MinLevel` and `MaxLevel`, under the calibration of the lamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
     pub floor: u8,
     pub max: u8,
+    /// Level the lamp needs to light up from dark.
+    pub start: Option<u8>,
+    /// Levels at 25, 50 and 75 %; `None`: in proportion.
+    pub curve: Option<[u8; 3]>,
 }
 
 impl Range {
     /// What Level Control allows when the dimmer says nothing.
-    pub const FULL: Range = Range { floor: 1, max: 254 };
+    pub const FULL: Range = Range { floor: 1, max: 254, start: None, curve: None };
 
     /// The range of a dimmer, `min_level` of the settings first. Whatever
-    /// the device and the file say, a lit level fits above the floor.
+    /// the device and the file say, a lit level fits above the floor, and the
+    /// curve stays within it.
     pub fn of(device_min: Option<u8>, device_max: Option<u8>, config: &Config) -> Range {
         let max = device_max.unwrap_or(Self::FULL.max).clamp(2, Self::FULL.max);
         let floor = config.min_level.or(device_min).unwrap_or(Self::FULL.floor).clamp(1, max - 1);
-        Range { floor, max }
+        let within = |level: u8| level.clamp(floor + 1, max);
+        Range { floor, max, start: config.start_level.map(within), curve: config.curve.map(|curve| curve.map(within)) }
     }
 
-    /// The dimmest lit level: reaching the floor itself turns the lamp off.
-    fn lowest(self) -> u8 {
+    /// The dimmest lit level: reaching the floor itself leaves the lamp dark.
+    pub fn lowest(self) -> u8 {
         self.floor + 1
+    }
+
+    /// The level of a position from the dimmest light (0) to the brightest
+    /// (1): straight lines between the measured points.
+    fn at(self, position: f32) -> u8 {
+        let position = position.clamp(0.0, 1.0);
+        let (from, to, along) = match self.curve {
+            None => (self.lowest(), self.max, position),
+            Some([quarter, half, three_quarters]) => {
+                let points = [self.lowest(), quarter, half, three_quarters, self.max];
+                let segment = ((position * 4.0) as usize).min(3);
+                (points[segment], points[segment + 1], position * 4.0 - segment as f32)
+            }
+        };
+        from + (f32::from(to.saturating_sub(from)) * along + 0.5) as u8
     }
 
     /// The level of a ceiling of `cap_percent`: no command goes above it.
     pub fn ceiling(self, cap_percent: u8) -> u8 {
-        let span = f32::from(self.max - self.lowest());
-        let cap = f32::from(cap_percent.clamp(1, 100)) / 100.0;
-        self.lowest() + (span * cap + 0.5) as u8
+        self.at(f32::from(cap_percent.clamp(1, 100)) / 100.0)
     }
 
     /// The level of `share` (0 to 1) of the ceiling; a lit level even for a
     /// faint share, dark is asked for apart.
     pub fn level(self, share: f32, cap_percent: u8) -> u8 {
-        let ceiling = self.ceiling(cap_percent);
-        let span = f32::from(ceiling - self.lowest());
-        let level = self.lowest() + (span * share.clamp(0.0, 1.0) + 0.5) as u8;
-        level.min(ceiling)
+        let cap = f32::from(cap_percent.clamp(1, 100)) / 100.0;
+        self.at(share.clamp(0.0, 1.0) * cap).min(self.ceiling(cap_percent))
+    }
+
+    /// The percentage whose level is the closest to `level`, 0 for off.
+    pub fn percent(self, level: u8) -> u8 {
+        if level == 0 {
+            return 0;
+        }
+        (1..=100).min_by_key(|percent| self.ceiling(*percent).abs_diff(level)).unwrap_or(100)
+    }
+
+    /// What the lamp turns on at from dark for `percent`: never below what it
+    /// needs to light up.
+    pub fn switch_level(self, percent: u8) -> u8 {
+        self.level(1.0, percent).max(self.start.unwrap_or(0))
     }
 }
 
@@ -351,11 +382,38 @@ mod tests {
     #[test]
     fn the_floor_of_the_settings_wins_over_the_dimmer() {
         let config = config_with(json!({ "min_level": 40 }));
-        assert_eq!(Range::of(Some(1), Some(254), &config), Range { floor: 40, max: 254 });
-        assert_eq!(Range::of(Some(10), None, &self::config()), Range { floor: 10, max: 254 });
+        assert_eq!(Range::of(Some(1), Some(254), &config), Range { floor: 40, ..Range::FULL });
+        assert_eq!(Range::of(Some(10), None, &self::config()), Range { floor: 10, ..Range::FULL });
         assert_eq!(Range::of(None, None, &self::config()), Range::FULL);
         // A dimmer that says nonsense still leaves room for a lit level.
-        assert_eq!(Range::of(Some(254), Some(3), &self::config()), Range { floor: 2, max: 3 });
+        assert_eq!(Range::of(Some(254), Some(3), &self::config()), Range { floor: 2, max: 3, ..Range::FULL });
+    }
+
+    #[test]
+    fn a_calibrated_lamp_is_driven_where_it_shows() {
+        let config = config_with(json!({ "min_level": 76, "start_level": 120, "curve": [90, 110, 160] }));
+        let range = Range::of(Some(1), Some(254), &config);
+        assert_eq!(range.lowest(), 77);
+        for (percent, level) in [(25, 90), (50, 110), (75, 160), (100, 254)] {
+            assert_eq!(range.ceiling(percent), level, "{percent} %");
+            assert_eq!(range.percent(level), percent, "level {level}");
+        }
+        // Between two points, a straight line.
+        assert_eq!(range.ceiling(40), 102);
+        assert_eq!(range.percent(0), 0);
+        assert_eq!(range.percent(1), 1);
+        // From dark, never below what lights the lamp.
+        assert_eq!(range.switch_level(40), 120);
+        assert_eq!(range.switch_level(75), 160);
+        // Brighter never means a lower level, and the ceiling holds.
+        let levels: Vec<u8> = (1..=100).map(|percent| range.ceiling(percent)).collect();
+        assert!(levels.windows(2).all(|pair| pair[0] <= pair[1]), "{levels:?}");
+        for share in 0..=10 {
+            assert!(range.level(share as f32 / 10.0, 40) <= range.ceiling(40));
+        }
+        // A curve below the floor is brought above it.
+        let config = config_with(json!({ "min_level": 100, "curve": [10, 20, 160] }));
+        assert_eq!(Range::of(None, None, &config).curve, Some([101, 101, 160]));
     }
 
     #[test]

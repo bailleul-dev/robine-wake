@@ -6,6 +6,7 @@ import gleam/json.{type Json}
 import gleam/option.{type Option}
 import gleam/result
 import robine/alarm.{type Alarm, type Settings}
+import robine/calibration
 import robine/dimmer
 import robine/id.{type Id}
 import robine/level.{type Percent}
@@ -53,6 +54,10 @@ pub type Command {
   /// Turns the lamp on as its own switch does: at the level of the hour.
   SwitchDimmerOn
   SetDimmerCeilings(dimmer.Ceilings)
+  /// Shows a raw level of the dimmer, for the calibration of the lamp.
+  TryDimmerLevel(calibration.Trial)
+  /// Keeps what was measured of the lamp, or forgets it.
+  SetDimmerCalibration(Result(calibration.Measure, Nil))
 }
 
 pub type Reply {
@@ -129,9 +134,10 @@ pub fn operation(command: Command) -> String {
     PairDimmer(..) -> "light.dimmer.pair"
     CancelDimmerPairing -> "light.dimmer.pairing.cancel"
     RemoveDimmer -> "light.dimmer.remove"
-    TestDimmer(..) -> "light.dimmer.test"
+    TestDimmer(..) | TryDimmerLevel(..) -> "light.dimmer.test"
     SetDimmerLevel(..) | SwitchDimmerOn -> "light.dimmer.set"
-    SetDimmerCeilings(..) -> "settings.light_dimmer.set"
+    SetDimmerCeilings(..) | SetDimmerCalibration(..) ->
+      "settings.light_dimmer.set"
   }
 }
 
@@ -190,6 +196,31 @@ pub fn body(command: Command) -> Json {
     TestDimmer(percent) | SetDimmerLevel(percent) ->
       json.object([#("percent", json.int(percent))])
     SwitchDimmerOn -> json.object([#("on", json.bool(True))])
+    TryDimmerLevel(calibration.FromDark(level)) ->
+      json.object([
+        #("level", json.int(level)),
+        #("from_off", json.bool(True)),
+      ])
+    TryDimmerLevel(calibration.Lit(level:, kick:)) ->
+      json.object([#("level", json.int(level)), #("kick", json.int(kick))])
+    SetDimmerCalibration(Ok(measure)) ->
+      json.object([
+        #("min_level", json.int(measure.min_level)),
+        #("start_level", json.int(measure.start_level)),
+        #(
+          "curve",
+          json.array(
+            [measure.quarter, measure.half, measure.three_quarters],
+            json.int,
+          ),
+        ),
+      ])
+    SetDimmerCalibration(Error(Nil)) ->
+      json.object([
+        #("min_level", json.null()),
+        #("start_level", json.null()),
+        #("curve", json.null()),
+      ])
     SetDimmerCeilings(dimmer.Ceilings(sunset:, breathing:, dawn:)) ->
       json.object([
         #("sunset_percent", json.int(sunset)),

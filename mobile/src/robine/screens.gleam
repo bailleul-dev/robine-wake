@@ -14,6 +14,7 @@ import robine/actions
 import robine/alarm.{type Alarm}
 import robine/breathing.{type Breathing, Guided}
 import robine/calendar
+import robine/calibration
 import robine/command
 import robine/dimmer
 import robine/id
@@ -1716,8 +1717,16 @@ fn dimmer_card(desktop: Bool) -> Element {
 fn render_dimmer_card(desktop: Bool) -> Element {
   let state = store.use_app_state()
   let #(code, set_code) = redraw.use_state("")
-  let dimmer.Dimmer(link:, pairing:, ceilings:, percent:, switch:, ..) =
-    state.clock.dimmer
+  let dimmer.Dimmer(
+    link:,
+    pairing:,
+    ceilings:,
+    percent:,
+    switch:,
+    top:,
+    calibrated:,
+    ..,
+  ) = state.clock.dimmer
   let paired = dimmer.paired(state.clock.dimmer)
   let text = fn(color, content) {
     label([s.font_size(14), s.line_height(20), s.color(color)], content)
@@ -1775,6 +1784,11 @@ fn render_dimmer_card(desktop: Bool) -> Element {
           |> theme.with_icon("bulb")
           |> theme.disabled(state.busy || link != dimmer.Reachable)
           |> theme.render,
+        dimmer_calibration(
+          top,
+          calibrated,
+          state.busy || link != dimmer.Reachable,
+        ),
         theme.button("Retirer le variateur", fn() {
           ignore(actions.send(command.RemoveDimmer))
         })
@@ -1888,6 +1902,135 @@ fn dimmer_manual(percent: Int, disabled: Bool) -> Element {
       theme.moon,
     ),
   ])
+}
+
+fn dimmer_calibration(top: Int, calibrated: Bool, disabled: Bool) -> Element {
+  native.component("DimmerCalibration", render_dimmer_calibration)(#(
+    top,
+    calibrated,
+    disabled,
+  ))
+}
+
+/// The assistant that measures the lamp by eye, step by step.
+fn render_dimmer_calibration(props: #(Int, Bool, Bool)) -> Element {
+  let #(top, calibrated, disabled) = props
+  let #(wizard, set_wizard) = redraw.use_state(None)
+  let muted = fn(content) {
+    label([s.font_size(14), s.line_height(20), s.color(theme.muted)], content)
+  }
+  let show = fn(trial) { ignore(actions.send(command.TryDimmerLevel(trial))) }
+  let move = fn(wizard: calibration.Wizard) {
+    set_wizard(Some(wizard))
+    case wizard.step {
+      calibration.Review -> Nil
+      _ -> show(calibration.trial(wizard))
+    }
+  }
+  let close = fn() { set_wizard(None) }
+  let action = fn(title, icon, on_press) {
+    theme.button(title, on_press)
+    |> theme.with_icon(icon)
+    |> theme.disabled(disabled)
+    |> theme.render
+  }
+  case wizard {
+    None ->
+      column([s.gap(10)], [
+        muted(case calibrated {
+          True -> "Lampe étalonnée : les pourcentages suivent vos mesures."
+          False ->
+            "Lampe non étalonnée : si elle reste noire à faible pourcentage, ou varie par à-coups, étalonnez-la."
+        }),
+        action("Étalonner la lampe", "options", fn() {
+          move(calibration.begin(top))
+        }),
+        case calibrated {
+          True ->
+            action("Oublier l’étalonnage", "refresh", fn() {
+              ignore(actions.send(command.SetDimmerCalibration(Error(Nil))))
+            })
+          False -> column([], [])
+        },
+      ])
+    Some(wizard) -> {
+      let step = wizard.step
+      let adjust = fn(title, by) {
+        action(title, pick(by > 0, "add", "remove"), fn() {
+          move(calibration.adjust(wizard, by))
+        })
+      }
+      let controls = case calibration.measure(wizard) {
+        Ok(measure) -> [
+          muted(
+            "Allumage "
+            <> int.to_string(measure.start_level)
+            <> " · minimum "
+            <> int.to_string(measure.min_level + 1)
+            <> " · 25 % "
+            <> int.to_string(measure.quarter)
+            <> " · 50 % "
+            <> int.to_string(measure.half)
+            <> " · 75 % "
+            <> int.to_string(measure.three_quarters)
+            <> " (sur "
+            <> int.to_string(wizard.top)
+            <> ")",
+          ),
+          action("Enregistrer", "checkmark", fn() {
+            ignore(actions.send(command.SetDimmerCalibration(Ok(measure))))
+            close()
+          }),
+        ]
+        Error(Nil) -> [
+          label(
+            [s.font_size(18), s.font_weight("700"), s.color(theme.text)],
+            "Niveau "
+              <> int.to_string(wizard.level)
+              <> " sur "
+              <> int.to_string(wizard.top),
+          ),
+          row([s.gap(8), s.flex_wrap("wrap")], [
+            adjust("10", -10),
+            adjust("2", -2),
+            adjust("2", 2),
+            adjust("10", 10),
+          ]),
+          case calibration.references(wizard) {
+            Ok(#(low, high)) ->
+              row([s.gap(8), s.flex_wrap("wrap")], [
+                action("Voir le bas", "moon", fn() {
+                  show(calibration.Lit(low, wizard.start))
+                }),
+                action("Voir mon choix", "bulb", fn() {
+                  show(calibration.trial(wizard))
+                }),
+                action("Voir le haut", "sunny", fn() {
+                  show(calibration.Lit(high, wizard.start))
+                }),
+              ])
+            Error(Nil) ->
+              action("Réessayer", "refresh", fn() {
+                show(calibration.trial(wizard))
+              })
+          },
+          action(calibration.confirm_label(step), "checkmark", fn() {
+            move(calibration.confirm(wizard))
+          }),
+        ]
+      }
+      column([s.gap(10)], [
+        theme.eyebrow("Étalonnage " <> calibration.title(step), theme.lavender),
+        muted(calibration.instructions(step)),
+        ..list.append(controls, [
+          action("Abandonner l’étalonnage", "close", fn() {
+            close()
+            ignore(actions.send(command.SetDimmerLevel(0)))
+          }),
+        ])
+      ])
+    }
+  }
 }
 
 /// One ceiling, in percent of what the dimmer can do.
