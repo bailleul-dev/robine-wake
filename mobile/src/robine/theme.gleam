@@ -383,7 +383,7 @@ fn native_glass_button(button: Button) -> Element {
           // in the row's flex layout before `frame(maxWidth:)` can expand it.
           True -> [s.flex(1), s.align_self("stretch")]
           False -> [s.align_self("center")]
-        },
+        }
       ]),
     ],
     [
