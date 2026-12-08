@@ -440,12 +440,15 @@ impl DimmerLight {
         let mut state = self.state.lock().unwrap();
         let percent = state.config.switch_percent(chrono::Utc::now());
         let range = Range::of(status.min_level, status.max_level, &state.config);
+        let lit = range.switch_level(percent);
         // Written first, should the hour have just turned.
-        self.driver.set_on_level(range.switch_level(percent));
-        self.driver.send(LevelCommand::On);
+        self.driver.set_on_level(lit);
+        // The level, not `On`: that does nothing to a dimmer already on, even
+        // at a level where the lamp is dark.
+        self.driver.send(LevelCommand::Move { level: lit, transition_ds: 0 });
         // Dimmer than what lights it: down once it is lit.
         let target = range.level(1.0, percent);
-        state.follow = (target < range.switch_level(percent))
+        state.follow = (target < lit)
             .then(|| (self.now_ms() + KICK_MS, LevelCommand::Move { level: target, transition_ds: 5 }));
         state.runner = Runner::default();
         state.test_until = Some(HELD);
@@ -606,11 +609,9 @@ pub mod fake {
 
         fn send(&self, command: LevelCommand) {
             self.sent.lock().unwrap().push(command);
-            let on_level = *self.on_level.lock().unwrap();
             self.status.lock().unwrap().level = match command {
                 LevelCommand::Move { level, .. } => Some(level),
                 LevelCommand::Off => Some(0),
-                LevelCommand::On => on_level,
             };
         }
 
@@ -752,12 +753,25 @@ mod tests {
         assert_eq!(light.dto()["switch_percent"], json!(percent));
 
         light.set(&body(json!({ "on": true }))).unwrap();
-        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::On));
+        assert_eq!(
+            dimmer.sent.lock().unwrap().last(),
+            Some(&LevelCommand::Move { level: expected(percent), transition_ds: 0 })
+        );
         assert_eq!(light.dto()["manual_percent"], json!(percent));
         assert_eq!(dimmer.status().level, Some(expected(percent)));
 
         dimmer.set_link(Link::Down);
         assert_eq!(light.set(&body(json!({ "on": true }))), Err("light_unavailable"));
+    }
+
+    #[test]
+    fn turning_on_lights_a_dimmer_left_on_in_the_dark() {
+        let (light, dimmer) = light(Link::Up);
+        dimmer.status.lock().unwrap().level = Some(1);
+
+        light.set(&body(json!({ "on": true }))).unwrap();
+        let percent = light.dto()["manual_percent"].as_u64().unwrap() as u8;
+        assert_eq!(dimmer.status().level, Some(Range::FULL.switch_level(percent)));
     }
 
     #[test]
