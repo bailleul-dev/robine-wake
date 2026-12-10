@@ -22,6 +22,7 @@ use rs_matter::cert::{MAX_CERT_TLV_AND_ASN1_LEN, MAX_CERT_TLV_LEN};
 use rs_matter::crypto::{
     default_crypto, CanonAeadKey, CanonPkcSecretKey, Crypto, Rng as _, SecretKey, SigningSecretKey,
 };
+use rs_matter::dm::clusters::adm_comm::{self, OpenCommissioningWindowRequestBuilder};
 use rs_matter::dm::clusters::app::level_control::LevelControlClient as _;
 use rs_matter::dm::clusters::app::on_off::OnOffClient as _;
 use rs_matter::dm::clusters::basic_info::BasicInformationClient as _;
@@ -30,12 +31,14 @@ use rs_matter::dm::clusters::noc::OperationalCredentialsClient as _;
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::ROOT_ENDPOINT_ID;
 use rs_matter::error::{Error, ErrorCode};
+use rs_matter::im::invoke_cmd;
 use rs_matter::onboard::cac::RcacGenerator;
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::onboard::{CommissionHooks, CommissionOptions, CommissionStep, Commissioner};
 use rs_matter::pairing::qr::QrPayload;
+use rs_matter::sc::pase::spake2p::{Spake2P, Spake2pVerifierPassword, Spake2pVerifierStr};
 use rs_matter::sc::ExchangeInitiator as _;
-use rs_matter::tlv::{Nullable, OctetStr};
+use rs_matter::tlv::{Nullable, OctetStr, TLVTag, TLVWrite as _};
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::mdns::{CommissionableFilter, DottedName, MdnsRemoteService};
 use rs_matter::transport::network::{Address, IpAddr, NoNetwork};
@@ -43,10 +46,10 @@ use rs_matter::utils::init::InitMaybeUninit;
 use rs_matter::utils::futures::{select, select3, Either, Either3};
 use rs_matter::utils::storage::String as MatterString;
 use rs_matter::utils::timers::{Duration, Timer};
-use rs_matter::Matter;
+use rs_matter::{BasicCommData, Matter};
 
 use crate::store::{self, Stored};
-use crate::{Device, Event, LevelCommand, Link, PairRequest, Pairing, Request, Shared, Transport, Wifi};
+use crate::{Device, Event, LevelCommand, Link, PairRequest, Pairing, Request, Shared, Transport, Wifi, SHARE_SECS};
 
 const FABRIC_ID: u64 = 1;
 const CONTROLLER_NODE_ID: u64 = 112_233;
@@ -93,6 +96,12 @@ impl Failure {
     pub fn of(code: &'static str, error: impl core::fmt::Debug) -> Failure {
         Failure { code, detail: format!("{error:?}") }
     }
+}
+
+/// The 11 digit setup code of a passcode and a discriminator.
+pub(crate) fn manual_code(passcode: u32, discriminator: u16) -> String {
+    let data = BasicCommData { password: passcode.to_le_bytes().into(), discriminator };
+    data.compute_pretty_pairing_code().as_str().to_string()
 }
 
 /// The passcode and the discovery filter a setup code describes.
@@ -322,6 +331,22 @@ async fn operate<C: Crypto>(
                     }
                     continue;
                 }
+                Either::First(Ok(Request::Share { passcode, discriminator })) => {
+                    if let Some(active) = active.as_ref() {
+                        let opened = answered(open_window(ctx, active, passcode, discriminator)).await;
+                        ctx.shared.update(|status| {
+                            let Some(share) = &mut status.share else { return };
+                            match opened {
+                                Ok(()) => share.stage = "open",
+                                Err(error) => {
+                                    share.stage = "failed";
+                                    share.detail = Some(format!("{error:?}"));
+                                }
+                            }
+                        });
+                    }
+                    continue;
+                }
                 Either::First(Ok(Request::Command)) => match ctx.shared.slot.lock().unwrap().take() {
                     Some(command) => Some(command),
                     // Only an `OnLevel` to write: the check below does it.
@@ -342,6 +367,11 @@ async fn operate<C: Crypto>(
                 ctx.shared.update(|status| {
                     status.link = Link::Up;
                     status.last_error = None;
+                    // A reading overtaken by a command says nothing.
+                    status.found = match command {
+                        None if ctx.shared.slot.lock().unwrap().is_none() => seen,
+                        _ => None,
+                    };
                     match command {
                         Some(LevelCommand::Move { level, .. }) => status.level = Some(level),
                         Some(LevelCommand::Off) => status.level = Some(0),
@@ -372,6 +402,7 @@ async fn operate<C: Crypto>(
                 let reason = format!("{error:?}");
                 ctx.shared.update(|status| {
                     status.link = Link::Down;
+                    status.found = None;
                     status.last_error = Some(reason.clone());
                 });
                 if was != Link::Down {
@@ -420,6 +451,66 @@ async fn deliver<C: Crypto>(
     }
 }
 
+/// Has the dimmer take a second controller that knows `passcode`
+/// (`OpenCommissioningWindow`), in place of any window it had open.
+async fn open_window<C: Crypto>(
+    ctx: &Ctx<'_, C>,
+    active: &Active,
+    passcode: u32,
+    discriminator: u16,
+) -> Result<(), Error> {
+    /// The least Matter allows: the passcode is random and short-lived.
+    const ITERATIONS: u32 = 1_000;
+    /// The command must follow its announcement within this long.
+    const TIMED_MS: u16 = 5_000;
+
+    let salt: [u8; 32] = rand::random();
+    let password: Spake2pVerifierPassword = passcode.to_le_bytes().into();
+    let mut verifier = Spake2pVerifierStr::new();
+    Spake2P::compute_verifier(ctx.crypto, password.reference(), ITERATIONS, &salt, &mut verifier)?;
+
+    let initiate = || Exchange::initiate(ctx.matter, ctx.crypto, active.fab_idx, active.stored.node_id);
+    let command = |command: u32| (ROOT_ENDPOINT_ID, adm_comm::FULL_CLUSTER.id, command);
+
+    // Refused when no window is open: of no consequence.
+    let (endpoint, cluster, revoke) = command(adm_comm::CommandId::RevokeCommissioning as u32);
+    let _ = invoke_cmd(initiate().await?, Some(TIMED_MS), |message| {
+        message
+            .timed_request(true)?
+            .invoke_requests()?
+            .push()?
+            .path(endpoint, cluster, revoke)?
+            .data(|writer| {
+                writer.start_struct(&TLVTag::Context(1))?;
+                Ok(writer.end_container()?)
+            })?
+            .end()?
+            .end()?
+            .end()
+    })
+    .await;
+
+    let (endpoint, cluster, open) = command(adm_comm::CommandId::OpenCommissioningWindow as u32);
+    invoke_cmd(initiate().await?, Some(TIMED_MS), |message| {
+        message
+            .timed_request(true)?
+            .invoke_requests()?
+            .push()?
+            .path(endpoint, cluster, open)?
+            .data_builder::<OpenCommissioningWindowRequestBuilder<_>>()?
+            .commissioning_timeout(SHARE_SECS)?
+            .pake_passcode_verifier(OctetStr::new(verifier.access()))?
+            .discriminator(discriminator)?
+            .iterations(ITERATIONS)?
+            .salt(OctetStr::new(&salt))?
+            .end()?
+            .end()?
+            .end()?
+            .end()
+    })
+    .await
+}
+
 async fn write_on_level<C: Crypto>(ctx: &Ctx<'_, C>, active: &Active, level: u8) -> Result<(), Error> {
     Exchange::initiate(ctx.matter, ctx.crypto, active.fab_idx, active.stored.node_id)
         .await?
@@ -451,6 +542,7 @@ async fn unpair<C: Crypto>(ctx: &Ctx<'_, C>, active: Active) {
         status.link = Link::Unpaired;
         status.device = None;
         status.level = None;
+        status.share = None;
         status.last_error = None;
     });
     (ctx.shared.config.notify)(Event::Removed);

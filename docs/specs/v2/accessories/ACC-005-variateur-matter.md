@@ -311,3 +311,30 @@ minute et ne l'écrit que s'il change, puis à chaque redémarrage du daemon.
 La vérification périodique lit `OnOff` et `CurrentLevel` : un allumage ou une
 extinction à l'interrupteur apparaît dans `level` en moins d'une minute.
 Vérifié en boucle locale contre `dimmable_light` (`tests/loopback.rs`).
+
+Un appui long sur l'interrupteur descend jusqu'au minimum du variateur, plus
+bas que `min_level` : la lampe est noire et le variateur se dit allumé (vu le
+2026-12-08). Quand la vérification la trouve ainsi, sans programme ni essai de
+niveau en cours, le réveil la remonte au niveau d'allumage de l'heure
+(`switch_percent`), en moins d'une minute : sa plus faible lumière ne se voit
+pas en plein jour (vu le 2026-12-10). Sans `min_level`, rien n'est touché.
+
+## Partage avec un second contrôleur
+
+`light.dimmer.share` (corps vide) ouvre le variateur appairé à un second
+contrôleur pendant 10 minutes (`OpenCommissioningWindow`), par exemple le
+prototype ESP32-S3. L'état porte alors `share` :
+
+```json
+{"code":"1234-567-8901","stage":"open","detail":null,"expires_in_s":597}
+```
+
+`stage` vaut `opening`, `open` ou `failed` ; le code ne marche qu'une fois
+`open`. Le second contrôleur l'appaire par le réseau, et les deux pilotent
+ensuite le variateur. Une nouvelle demande remplace la précédente. Refusé
+avec `dimmer_not_paired` ou `light_unavailable`. `share` redevient `null` au
+bout des 10 minutes. `scripts/dimmer-trial share` affiche le code.
+
+Vérifié en boucle locale contre `dimmable_light` (`tests/loopback.rs`), pas
+encore sur le variateur réel.
+

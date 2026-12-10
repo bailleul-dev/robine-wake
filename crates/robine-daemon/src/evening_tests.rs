@@ -342,6 +342,8 @@ fn a_dimmer_is_paired_takes_the_light_and_is_removed() {
     let (refused, _) = w.execute("light.dimmer.pair", json!({ "code": "3497-011-2332" }));
     assert_eq!(refused["error"]["code"], "dimmer_already_paired");
 
+    let (shared, _) = w.execute("light.dimmer.share", json!({}));
+    assert_eq!(shared["body"]["share"]["code"], "3497-011-2332", "{shared}");
     let (removed, _) = w.execute("light.dimmer.remove", json!({}));
     assert_eq!(removed["body"]["paired"], false);
     let (refused, _) = w.execute("light.dimmer.remove", json!({}));

@@ -11,6 +11,7 @@
 #   scripts/dimmer-trial ceilings <sunset> <breathing> <dawn>   percents
 #   scripts/dimmer-trial restart                     restart the daemon (ssh), time the link (G3)
 #   scripts/dimmer-trial logs                        the daemon's journal (ssh)
+#   scripts/dimmer-trial share                       open it to a second controller, print the code
 #   scripts/dimmer-trial cancel | remove
 #
 # HOST (default robine-wake.local) and PORT (default 4000) name the clock.
@@ -89,6 +90,11 @@ case "${1:-}" in
     ;;
   logs) ssh "${SSH_OPTS[@]}" "root@$HOST" 'tail -n 300 /run/log/robine-wake/current' ;;
   cancel) call light.dimmer.pairing.cancel | jq -c . ;;
+  share)
+    call light.dimmer.share | jq -e '.status == "ok"' >/dev/null || { echo "refused: is the dimmer paired and reachable?" >&2; exit 1; }
+    sleep 3
+    dimmer | jq '.share'
+    ;;
   remove) call light.dimmer.remove | jq -c . ;;
-  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

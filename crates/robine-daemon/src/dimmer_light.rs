@@ -50,9 +50,14 @@ pub struct DriverStatus {
     pub device: Value,
     /// Level of the last command it acknowledged, 0 once off.
     pub level: Option<u8>,
+    /// The level it was last read at, as long as nothing was sent since:
+    /// where something else than this side left it.
+    pub found: Option<u8>,
     /// The pairing in progress or how the last one ended.
     pub pairing: Value,
     pub pairing_active: bool,
+    /// The opening to a second controller, while its time lasts.
+    pub share: Value,
     pub last_error: Option<String>,
 }
 
@@ -77,6 +82,9 @@ pub trait Driver: Send + Sync {
     fn pair(&self, request: PairRequest) -> Result<(), &'static str>;
     fn cancel_pairing(&self);
     fn unpair(&self) -> Result<(), &'static str>;
+    /// Opens the dimmer to a second controller; the code shows in the
+    /// status. Never blocks.
+    fn share(&self) -> Result<(), &'static str>;
     /// How a dimmer can be reached for its pairing: `ip`, `ble`.
     fn transports(&self) -> Vec<&'static str>;
 }
@@ -224,6 +232,7 @@ impl DimmerLight {
                 wake
             }
         };
+        self.light_up_if_left_dark(&mut state);
         let wake = [wake, state.follow.map(|(at, _)| at)].into_iter().flatten().min();
         if !state.kicked {
             let sleep = wake.map_or(Duration::from_secs(3_600), |wake| Duration::from_millis(wake.saturating_sub(now)));
@@ -233,6 +242,29 @@ impl DimmerLight {
             }
         }
         state.kicked = false;
+    }
+
+    /// The dimmer's own switch, held down, goes below the lowest level that
+    /// lights the lamp: on, and dark. A lamp found there is brought up to the
+    /// level its switch turns it on at: its faintest light does not show by
+    /// day.
+    fn light_up_if_left_dark(&self, state: &mut State) {
+        // A program, a level being looked at or a command on its way decide.
+        if !matches!(state.test_until, None | Some(HELD)) || !state.runner.idle() || state.follow.is_some() {
+            return;
+        }
+        // Only the calibration says which levels are dark.
+        if state.config.min_level.is_none() {
+            return;
+        }
+        // Read under the lock, under which everything is sent.
+        let status = self.driver.status();
+        let range = Range::of(status.min_level, status.max_level, &state.config);
+        if status.link == Link::Up && status.found.is_some_and(|level| (1..=range.floor).contains(&level)) {
+            state.manual_percent = None;
+            let level = range.switch_level(state.config.switch_percent(chrono::Utc::now()));
+            self.drive(state, status.level, range, LevelCommand::Move { level, transition_ds: 5 });
+        }
     }
 
     /// Sends `command`, lighting the lamp first when it is dark and told to
@@ -287,6 +319,7 @@ impl DimmerLight {
         dto.insert("link".into(), json!(status.link.as_str()));
         dto.insert("transports".into(), json!(self.driver.transports()));
         dto.insert("pairing".into(), status.pairing);
+        dto.insert("share".into(), status.share);
         dto.insert("device".into(), status.device);
         dto.insert("level".into(), json!(status.level));
         let state = self.state.lock().unwrap();
@@ -365,6 +398,11 @@ impl DimmerLight {
     /// `light.dimmer.remove`: the strip is the light again.
     pub fn remove(&self) -> Result<(), &'static str> {
         self.driver.unpair()
+    }
+
+    /// `light.dimmer.share`: another controller may pair with the dimmer.
+    pub fn share(&self) -> Result<(), &'static str> {
+        self.driver.share()
     }
 
     /// `light.dimmer.test`: a level to look at for a while. `percent` is a
@@ -558,6 +596,7 @@ pub fn absent_dto() -> Map<String, Value> {
     dto.insert("link".into(), json!("unpaired"));
     dto.insert("transports".into(), json!([]));
     dto.insert("pairing".into(), Value::Null);
+    dto.insert("share".into(), Value::Null);
     dto.insert("device".into(), Value::Null);
     dto.insert("level".into(), Value::Null);
     dto
@@ -585,8 +624,10 @@ pub mod fake {
                     max_level: None,
                     device: if link == Link::Unpaired { Value::Null } else { json!({ "endpoint": 1 }) },
                     level: None,
+                    found: None,
                     pairing: Value::Null,
                     pairing_active: false,
+                    share: Value::Null,
                     last_error: None,
                 }),
                 sent: Mutex::new(Vec::new()),
@@ -594,6 +635,16 @@ pub mod fake {
                 pairs: Mutex::new(Vec::new()),
                 notify,
             })
+        }
+
+        /// The dimmer read where this side did not put it.
+        pub fn read_at(&self, level: u8) {
+            {
+                let mut status = self.status.lock().unwrap();
+                status.level = Some(level);
+                status.found = Some(level);
+            }
+            (self.notify)(DimmerEvent::Changed);
         }
 
         pub fn set_link(&self, link: Link) {
@@ -609,7 +660,9 @@ pub mod fake {
 
         fn send(&self, command: LevelCommand) {
             self.sent.lock().unwrap().push(command);
-            self.status.lock().unwrap().level = match command {
+            let mut status = self.status.lock().unwrap();
+            status.found = None;
+            status.level = match command {
                 LevelCommand::Move { level, .. } => Some(level),
                 LevelCommand::Off => Some(0),
             };
@@ -650,6 +703,18 @@ pub mod fake {
                 status.level = None;
             }
             (self.notify)(DimmerEvent::Removed);
+            Ok(())
+        }
+
+        fn share(&self) -> Result<(), &'static str> {
+            {
+                let mut status = self.status.lock().unwrap();
+                if status.link == Link::Unpaired {
+                    return Err("dimmer_not_paired");
+                }
+                status.share = json!({ "code": "3497-011-2332", "stage": "open" });
+            }
+            (self.notify)(DimmerEvent::Changed);
             Ok(())
         }
 
@@ -772,6 +837,64 @@ mod tests {
         light.set(&body(json!({ "on": true }))).unwrap();
         let percent = light.dto()["manual_percent"].as_u64().unwrap() as u8;
         assert_eq!(dimmer.status().level, Some(Range::FULL.switch_level(percent)));
+    }
+
+    fn calibrated(light: &DimmerLight) -> Config {
+        let stored = crate::dimmer_settings::update(None, &body(json!({ "min_level": 62, "start_level": 63 }))).unwrap();
+        let config = crate::dimmer_settings::config(Some(&stored));
+        light.set_config(config);
+        config
+    }
+
+    /// Whatever the thread had to do about the last change is done.
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_lamp_found_on_in_the_dark_is_brought_up_to_the_level_of_its_switch() {
+        let (light, dimmer) = light(Link::Up);
+        let config = calibrated(&light);
+        let expected = Range::of(None, None, &config).switch_level(config.switch_percent(chrono::Utc::now()));
+        // Held down at its own switch, after a level set by hand.
+        light.set(&body(json!({ "percent": 60 }))).unwrap();
+        dimmer.read_at(1);
+        wait_for("the lamp lit", || dimmer.status().level == Some(expected));
+        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::Move { level: expected, transition_ds: 5 }));
+        assert_eq!(light.dto()["manual_percent"], Value::Null);
+        settle();
+        assert_eq!(dimmer.sent.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_lamp_off_lit_or_not_calibrated_is_left_alone() {
+        let (light, dimmer) = light(Link::Up);
+        // Not calibrated: nothing says which levels are dark.
+        dimmer.read_at(1);
+        settle();
+        calibrated(&light);
+        for level in [0, 63, 254] {
+            dimmer.read_at(level);
+            settle();
+        }
+        assert!(dimmer.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dark_level_this_side_asked_for_is_left_alone() {
+        let (light, dimmer) = light(Link::Up);
+        calibrated(&light);
+        // The calibration looks at dark levels.
+        light.test(&body(json!({ "level": 2 }))).unwrap();
+        settle();
+        dimmer.read_at(2);
+        settle();
+        assert_eq!(dimmer.status().level, Some(2));
+
+        // Off asked while the lamp still reads dim is not undone.
+        light.set(&body(json!({ "percent": 0 }))).unwrap();
+        settle();
+        assert_eq!(dimmer.sent.lock().unwrap().last(), Some(&LevelCommand::Off));
     }
 
     #[test]

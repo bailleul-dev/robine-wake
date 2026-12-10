@@ -178,6 +178,11 @@ impl Runner {
         }
     }
 
+    /// No program, and no `Off` owed.
+    pub fn idle(&self) -> bool {
+        self.playing.is_none() && !self.off_owed
+    }
+
     /// The program in progress, held ones included.
     pub fn scene(&self) -> Option<&LightScene> {
         self.playing.as_ref().map(|playing| &playing.scene)

@@ -111,7 +111,9 @@ fn pairs_drives_restarts_and_forgets_a_dimmer() {
     wait_for("on", 15, || dimmer.status().level.is_none());
     dimmer.set_on_level(90);
     wait_for("the OnLevel reached", 15, || dimmer.status().level == Some(77));
+    assert_eq!(dimmer.status().found, Some(77));
     dimmer.send(LevelCommand::Off);
+    assert_eq!(dimmer.status().found, None);
     wait_for("off again", 15, || dimmer.status().level == Some(0));
     dimmer.send(LevelCommand::On);
     wait_for("on again", 15, || dimmer.status().level.is_none());
@@ -139,6 +141,36 @@ fn pairs_drives_restarts_and_forgets_a_dimmer() {
     wait_for("the link after a restart", 30, || dimmer.link_up());
     dimmer.send(LevelCommand::Move { level: 120, transition_ds: 0 });
     wait_for("a command after a restart", 15, || dimmer.status().level == Some(120));
+
+    // A second controller joins with the code, and both drive the dimmer.
+    // Asked twice: the second sharing replaces the first.
+    dimmer.share().unwrap();
+    wait_for("the first sharing", 20, || dimmer.status().share.is_some_and(|share| share.stage != "opening"));
+    dimmer.share().unwrap();
+    wait_for("the sharing", 20, || dimmer.status().share.is_some_and(|share| share.stage != "opening"));
+    let share = dimmer.status().share.unwrap();
+    assert_eq!(share.stage, "open", "{share:?}");
+    let other_path = dir.path().join("other").join("matter.json");
+    let other = Dimmer::new(Config { state_path: other_path, notify: Box::new(|_| {}), ble_window: None });
+    assert_eq!(other.share().unwrap_err(), "dimmer_not_paired");
+    other
+        .pair(PairRequest {
+            code: share.code,
+            transport: Transport::Ip,
+            wifi: None,
+            address: Some("[::1]:5540".parse().unwrap()),
+            endpoint: 1,
+        })
+        .unwrap();
+    wait_for("the second pairing", 90, || !other.pairing());
+    let status = other.status();
+    assert_eq!(status.pairing.as_ref().map(|pairing| pairing.stage), Some("done"), "{status:?}");
+    other.send(LevelCommand::Move { level: 33, transition_ds: 0 });
+    wait_for("a command of the second controller", 15, || other.status().level == Some(33));
+    dimmer.send(LevelCommand::Move { level: 150, transition_ds: 0 });
+    wait_for("a command of the first one still", 15, || dimmer.status().level == Some(150));
+    other.unpair().unwrap();
+    drop(other);
 
     // Forgotten at once for who asks, then the dimmer is told and the file
     // removed.

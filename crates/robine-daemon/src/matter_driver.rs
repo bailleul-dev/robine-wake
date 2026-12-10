@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use robine_matter::{Config, Dimmer, Event, Transport, Wifi};
 use serde_json::{json, Value};
@@ -78,10 +79,19 @@ impl Driver for MatterDriver {
                 })
             }),
             level: status.level,
+            found: status.found,
             pairing: status.pairing.as_ref().map_or(Value::Null, |pairing| {
                 json!({ "stage": pairing.stage, "error": pairing.error, "detail": pairing.detail })
             }),
             pairing_active: self.dimmer.pairing(),
+            share: status.share.as_ref().map_or(Value::Null, |share| {
+                json!({
+                    "code": share.code,
+                    "stage": share.stage,
+                    "detail": share.detail,
+                    "expires_in_s": share.until.saturating_duration_since(Instant::now()).as_secs(),
+                })
+            }),
             last_error: status.last_error,
         }
     }
@@ -131,6 +141,10 @@ impl Driver for MatterDriver {
 
     fn unpair(&self) -> Result<(), &'static str> {
         self.dimmer.unpair()
+    }
+
+    fn share(&self) -> Result<(), &'static str> {
+        self.dimmer.share()
     }
 
     fn transports(&self) -> Vec<&'static str> {

@@ -91,13 +91,35 @@ pub struct Pairing {
     pub detail: Option<String>,
 }
 
+/// How long the dimmer stays open to a second controller.
+pub const SHARE_SECS: u16 = 600;
+
+/// The dimmer opened to a second controller, which pairs with `code` over the
+/// network while this one keeps driving it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+    /// The 11 digit setup code the other controller is given.
+    pub code: String,
+    /// `opening`, `open` or `failed`. The code works once `open`.
+    pub stage: &'static str,
+    /// What the Matter stack said, when it failed.
+    pub detail: Option<String>,
+    /// When the dimmer closes again.
+    pub until: Instant,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     pub link: Link,
     pub device: Option<Device>,
     /// Level of the last command the dimmer acknowledged, 0 once off.
     pub level: Option<u8>,
+    /// The level it was last read at, as long as nothing was sent since:
+    /// where its own switch, or someone else, left it.
+    pub found: Option<u8>,
     pub pairing: Option<Pairing>,
+    /// The last sharing asked for, while its time lasts.
+    pub share: Option<Share>,
     /// Why the dimmer is not reached, while it is not.
     pub last_error: Option<String>,
 }
@@ -145,6 +167,8 @@ pub const fn ble_supported() -> bool {
 pub(crate) enum Request {
     Pair(PairRequest),
     Unpair,
+    /// Open the dimmer to a second controller.
+    Share { passcode: u32, discriminator: u16 },
     /// A command waits in the slot.
     Command,
 }
@@ -198,6 +222,16 @@ struct Thread {
     started: Instant,
 }
 
+/// A passcode nobody can guess, none of those Matter forbids.
+fn new_passcode() -> u32 {
+    loop {
+        let passcode = rand::random_range(1..99_999_999u32);
+        if passcode % 11_111_111 != 0 && !matches!(passcode, 12_345_678 | 87_654_321) {
+            return passcode;
+        }
+    }
+}
+
 /// The room's dimmer. Its Matter stack runs on a thread of its own, started
 /// when there is a pairing to restore or to make.
 pub struct Dimmer {
@@ -215,7 +249,9 @@ impl Dimmer {
             link: if stored.is_some() { Link::Connecting } else { Link::Unpaired },
             device: stored.as_ref().map(actor::device_of),
             level: None,
+            found: None,
             pairing: None,
+            share: None,
             last_error: None,
         };
         let paired = stored.is_some();
@@ -272,7 +308,34 @@ impl Dimmer {
     }
 
     pub fn status(&self) -> Status {
-        self.shared.status.lock().unwrap().clone()
+        let mut status = self.shared.status.lock().unwrap().clone();
+        status.share = status.share.filter(|share| Instant::now() < share.until);
+        status
+    }
+
+    /// Opens the dimmer to a second controller for [`SHARE_SECS`]; the code
+    /// and how it goes show in [`Status::share`]. Never blocks.
+    pub fn share(&self) -> Result<(), &'static str> {
+        if !self.paired() {
+            return Err("dimmer_not_paired");
+        }
+        if !self.link_up() {
+            return Err("light_unavailable");
+        }
+        let (passcode, discriminator) = (new_passcode(), rand::random_range(0..0x1000u16));
+        let share = Share {
+            code: actor::manual_code(passcode, discriminator),
+            stage: "opening",
+            detail: None,
+            until: Instant::now() + Duration::from_secs(SHARE_SECS.into()),
+        };
+        self.shared.update(|status| status.share = Some(share));
+        if self.request(Request::Share { passcode, discriminator }) {
+            Ok(())
+        } else {
+            self.shared.update(|status| status.share = None);
+            Err("light_unavailable")
+        }
     }
 
     pub fn pairing(&self) -> bool {
@@ -322,6 +385,8 @@ impl Dimmer {
             status.link = Link::Unpaired;
             status.device = None;
             status.level = None;
+            status.found = None;
+            status.share = None;
             status.last_error = None;
         });
         if !told {
@@ -354,6 +419,9 @@ impl Dimmer {
             return;
         }
         *self.shared.slot.lock().unwrap() = Some(command);
+        // What was read is of no use from now on. Not through `update`: the
+        // owner may call this holding what its `notify` takes.
+        self.shared.status.lock().unwrap().found = None;
         self.request(Request::Command);
     }
 }
