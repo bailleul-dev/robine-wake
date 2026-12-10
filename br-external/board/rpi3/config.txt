@@ -16,9 +16,10 @@ dtparam=i2c_arm=on
 dtoverlay=hifiberry-dacplus
 # As v1 (config/rpi3-config.txt): the onboard Bluetooth controller keeps
 # the PL011 and is driven by the kernel (hci_uart, BlueZ) for the A2DP
-# music receiver; GPIO 14/15 carry the mini UART (ttyS0) to the guide
-# light's ESP32, its baud rate pinned by a fixed core clock. The kernel
-# console is on HDMI (cmdline.txt), never on that UART.
+# music receiver; GPIO 14/15 carry the mini UART (ttyS0), unused since the
+# guide light's ESP32 was removed (env.board), its baud rate pinned by a
+# fixed core clock. The kernel console is on HDMI (cmdline.txt), never on
+# that UART.
 enable_uart=1
 dtparam=krnbt=on
 core_freq=250

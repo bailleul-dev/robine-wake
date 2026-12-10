@@ -1,11 +1,10 @@
 #!/bin/sh
-# Login on the serial console. On the Pi the GPIO UART is wired to the guide
-# light's ESP32 (ROBINE_GUIDE_LIGHT_DEVICE): a getty there would read the
-# ESP32's answers, so it stays off. For a recovery login with the ESP32
-# unplugged: `touch /data/console` over SSH, then reboot.
+# Login on the console. A board that sets ROBINE_CONSOLE_LOGIN=on-demand (the
+# Pi) has none by default. For a recovery login: `touch /data/console` over
+# SSH, then reboot.
 . /etc/robine-wake/env
 [ -f /etc/robine-wake/env.board ] && . /etc/robine-wake/env.board
-if [ -n "$ROBINE_GUIDE_LIGHT_DEVICE" ] && [ ! -f /data/console ]; then
+if [ "$ROBINE_CONSOLE_LOGIN" = on-demand ] && [ ! -f /data/console ]; then
 	exec sleep 2147483647
 fi
 exec /sbin/getty -L console 0 vt100

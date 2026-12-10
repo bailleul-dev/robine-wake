@@ -1,8 +1,8 @@
 # Robine Wake
 
 Réveil connecté respectueux de la vie privée, pour Raspberry Pi 3 et HiFiBerry
-DAC+, avec une lumière guide (ruban WS2812B piloté par un ESP32), AirPlay 2,
-un récepteur Bluetooth et un bouton déporté LoRa.
+DAC+, avec un variateur Matter pour la lumière de la chambre, AirPlay 2, un
+récepteur Bluetooth et un bouton déporté LoRa.
 
 Le firmware est écrit en Rust sur un système Buildroot minimal. Il reprend 1:1
 le comportement du firmware v1 Elixir/Nerves, sauf là où la v1 avait des bugs
@@ -59,9 +59,11 @@ rpi0. Pour rpi3, il faut construire avec `DEV=1`.
 L'image rpi3 est une image de release : sans mode développement, et signée
 avec la clé de release de la v1 pour que le Pi fasse confiance à une seule clé.
 Elle fait sonner le haut-parleur du HAT (HiFiBerry DAC+, `mpg123` / `aplay`,
-volume par `amixer` comme la v1) et pilote la lumière guide sur la mini UART
-du connecteur GPIO (`/dev/ttyS0`, `core_freq=250`), le Bluetooth gardant la
-PL011 comme en v1. Le démon supervise les deux récepteurs musicaux de la v1 :
+volume par `amixer` comme la v1). La lumière guide (ruban WS2812B piloté par
+un ESP32 sur la mini UART) est désactivée : pour la rebrancher, décommenter
+`ROBINE_GUIDE_LIGHT_DEVICE` dans
+`br-external/board/rpi3/rootfs_overlay/etc/robine-wake/env.board`.
+Le démon supervise les deux récepteurs musicaux de la v1 :
 AirPlay 2 (`robine-airplayd`, `air_play.rs`) et le récepteur A2DP Bluetooth
 (D-Bus, BlueZ, BlueALSA et un agent d'appairage qui accepte tout,
 `bluetooth_audio.rs`). Le réveil leur prend toujours le haut-parleur : un
@@ -96,9 +98,9 @@ démon Rust lit tel quel (`schema_version: 1`), et copie les sons importés dans
 Vérifier ensuite :
 - `ssh root@robine-wake.local` ;
 - `curl http://robine-wake.local:4000/health`, qui doit montrer `audio.state` à
-  `available` et `guide_light.state` ;
-- une alarme réglée 2 minutes plus tard : elle sonne, le ruban fait l'aube, et
-  le dismiss arrête les deux.
+  `available` ;
+- une alarme réglée 2 minutes plus tard : elle sonne, la lampe fait l'aube
+  (variateur appairé), et le dismiss arrête les deux.
 
 ### Mises à jour suivantes
 
@@ -117,8 +119,7 @@ Flasher le firmware Nerves signé (`make firmware` puis `make burn-sd` dans
 
 ### Console et dépannage
 
-L'UART GPIO 14/15 sert à l'ESP32 de la lumière guide : la console du noyau est
-sur l'HDMI (`tty1`), sans login. Pour un login sur la console :
+La console du noyau est sur l'HDMI (`tty1`), sans login. Pour un login sur la console :
 `touch /data/console` par SSH, puis redémarrer.
 
 - **LED PWR et ACT** : allumées pendant le démarrage, puis éteintes par
