@@ -15,6 +15,46 @@ For _fastlane_ installation instructions, see [Installing _fastlane_](https://do
 
 ## iOS
 
+### ios signing
+
+```sh
+[bundle exec] fastlane ios signing
+```
+
+Installs the App Store certificate and profiles. `readonly:false` creates the missing ones.
+
+### ios sign_targets
+
+```sh
+[bundle exec] fastlane ios sign_targets
+```
+
+Signs each target of `project` with its match profile. `targets`: { name => bundle identifier }; `configurations`: those to sign, ["Release"] by default.
+
+### ios export_options
+
+```sh
+[bundle exec] fastlane ios export_options
+```
+
+Writes the ExportOptions.plist of an App Store export at `path`, signed with match's profiles.
+
+### ios next_build
+
+```sh
+[bundle exec] fastlane ios next_build
+```
+
+The build number after the latest upload, failed ones included.
+
+### ios testflight_upload
+
+```sh
+[bundle exec] fastlane ios testflight_upload
+```
+
+Sends `ipa` to TestFlight.
+
 ### ios beta
 
 ```sh
@@ -22,6 +62,14 @@ For _fastlane_ installation instructions, see [Installing _fastlane_](https://do
 ```
 
 Build and upload a new Robine Wake beta to TestFlight
+
+### ios build_ipa
+
+```sh
+[bundle exec] fastlane ios build_ipa
+```
+
+Build the App Store IPA without uploading it (build/ios/RobineWake.ipa)
 
 ----
 

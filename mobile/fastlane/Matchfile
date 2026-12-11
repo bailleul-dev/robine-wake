@@ -1,0 +1,7 @@
+# The app's certificate and profile, encrypted in fastlane-certificates
+# (the lanes are fastlane-shared's).
+git_url("git@github.com:bailleul-dev/fastlane-certificates.git")
+git_branch("main")
+type("appstore")
+team_id("986VZQX8W4")
+app_identifier(["fr.robine.wake"])

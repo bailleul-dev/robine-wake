@@ -45,26 +45,24 @@ IPHONE_ID='00008110-XXXXXXXXXXXX'
 
 ## Envoyer une bêta sur TestFlight
 
-Renseigner `FASTLANE_USER` et `APPLE_TEAM_ID` dans le `.env` racine, puis :
+La signature et l’envoi viennent des lanes communes du dépôt privé
+`fastlane-shared`, avec les certificats de `fastlane match`. Renseigner
+`ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_PATH` et `MATCH_PASSWORD` dans le `.env`
+racine, puis :
 
 ```sh
 make ios-beta CHANGELOG="Description des changements"
 ```
 
-La lane crée la fiche App Store Connect si elle n’existe pas, récupère le
-certificat et le profil App Store, choisit le numéro de build suivant sur
-TestFlight, régénère le projet natif avec `expo prebuild`, archive
-l’application puis l’envoie. L’IPA est conservée dans `build/ios`.
+La lane choisit le numéro de build suivant sur TestFlight, régénère le projet
+natif avec `expo prebuild`, le signe, archive l’application puis l’envoie.
+L’IPA est conservée dans `build/ios`.
 
 Pour imposer un numéro de build :
 
 ```sh
 make ios-beta BUILD_NUMBER=30
 ```
-
-Pour une CI sans session interactive, définir `ASC_KEY_ID`, `ASC_ISSUER_ID` et
-`ASC_KEY_FILEPATH` (ou `ASC_KEY_CONTENT`). Avec une clé API, la lane ne passe
-plus par la session Apple ID et ne crée donc pas la fiche App Store Connect.
 
 ## Développement
 
